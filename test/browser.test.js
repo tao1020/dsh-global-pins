@@ -83,7 +83,7 @@ function setup({
       clearTimeout,
     },
   );
-  let messages, injected;
+  let messages, injected, header, headerApi;
   const renameCalls = [],
     openCalls = [],
     searchCalls = [];
@@ -132,13 +132,21 @@ function setup({
         slots: {
           inject: (_name, fn) => fn(),
           register: (options, fn) => {
-            assert.equal(options.name, "sidebar.workspaces");
-            assert.ok(
-              options.priority < 0,
-              "lowest priority must shadow built-in 0",
-            );
-            component = fn;
-            injected = options.inject();
+            if (options.name === "sidebar.workspaces") {
+              assert.ok(
+                options.priority < 0,
+                "lowest priority must shadow built-in 0",
+              );
+              component = fn;
+              injected = options.inject();
+            } else {
+              assert.equal(
+                options.name,
+                "conversation.session.header.utilities",
+              );
+              header = fn;
+              headerApi = options.inject();
+            }
             return () => {};
           },
         },
@@ -247,6 +255,10 @@ function setup({
     nodes,
     row,
     find,
+    tab(id) {
+      find((n) => n.props["data-tab"] === id).props.onClick();
+      render();
+    },
     ws,
     list,
     unpinCalls,
@@ -410,16 +422,18 @@ test("ellipsis sorting options preserve mode switching and dismiss", () => {
       querySelector: () => ({ focus: () => selectedFocus++ }),
     };
     const choose = (mode) => {
-      f.find((n) => n.type === "button" && n.props.key === mode).props.onClick({
+      f.find(
+        (n) => n.type === "button" && n.props.key === mode && !n.props.role,
+      ).props.onClick({
         currentTarget: { closest: () => popup },
       });
       f.render();
     };
     assert.ok(f.find((n) => n.type === "summary").children.includes("⋯"));
     assert.equal(
-      f.find((n) => n.type === "button" && n.props.key === "manual").props[
-        "aria-pressed"
-      ],
+      f.find(
+        (n) => n.type === "button" && n.props.key === "manual" && !n.props.role,
+      ).props["aria-pressed"],
       true,
     );
     const before = f.saved();
@@ -428,11 +442,11 @@ test("ellipsis sorting options preserve mode switching and dismiss", () => {
     assert.equal(popup.open, false);
     assert.equal(selectedFocus, 1);
     choose("recent");
-    assert.deepEqual(f.saved(), { mode: "recent", orders: {} });
+    assert.deepEqual(f.saved(), { mode: "recent", tab: "pins", orders: {} });
     assert.equal(
-      f.find((n) => n.type === "button" && n.props.key === "recent").props[
-        "aria-pressed"
-      ],
+      f.find(
+        (n) => n.type === "button" && n.props.key === "recent" && !n.props.role,
+      ).props["aria-pressed"],
       true,
     );
     choose("manual");
@@ -1542,7 +1556,7 @@ test("locating expands the collapsed workspace holding the current session", () 
       .nodes()
       .find(
         (n) =>
-          n.props.className === "gp-header" &&
+          String(n.props.className ?? "").includes("gp-header") &&
           n.children.some((c) => c?.children?.[0] === "Workspace"),
       )
       .children.find((c) => c?.props?.["aria-expanded"] !== undefined);
@@ -1575,7 +1589,7 @@ test("the pinned header folds its rows without losing its tools", () => {
     const pinsHeader = () =>
       f.find(
         (n) =>
-          n.props.className === "gp-header" &&
+          String(n.props.className ?? "").includes("gp-header") &&
           n.children.some((c) => c?.props?.className === "gp-fold"),
       );
     assert.equal(
@@ -1607,7 +1621,7 @@ test("section spacing stays compact between folded groups", () => {
   const f = setup();
   try {
     const css = f.find((n) => n.type === "style").children.join("");
-    assert.match(css, /\.gp-header\{margin:6px 0 3px/);
+    assert.match(css, /\.gp-header\{margin:8px 0 4px/);
     assert.match(css, /\.gp-group\{margin-top:8px/);
   } finally {
     f.dispose();
@@ -1620,7 +1634,10 @@ test("pinned rows get their own container and the list uses a compact scale", ()
     const css = f.find((n) => n.type === "style").children.join("");
     assert.match(css, /\.gp\{font-size:13px\}/);
     assert.match(css, /\.gp-row\{min-height:32px\}/);
-    assert.match(css, /\.gp-header\{[^}]*background:rgba\(127,127,127,\.13\)/);
+    assert.match(
+      css,
+      /\.gp-header\{[^}]*background:var\(--dsw-alias-bg-layer-1\)[^}]*border:1px solid var\(--dsw-alias-border-l2\)/,
+    );
     assert.match(css, /\.gp-locate\{[^}]*width:26px;height:26px/);
     assert.match(css, /@keyframes gp-flash\{/);
     const pins = f.find((n) => n.props.className === "gp-pins");
@@ -1638,22 +1655,32 @@ test("pinned rows get their own container and the list uses a compact scale", ()
   }
 });
 
-test("sessions touched today sit in a recent section above the workspaces", () => {
-  const f = setup({ ids: ["a", "b", "c"], pinned: [] });
+test("conversations from the last three days live behind the Recent tab", () => {
+  const f = setup({ ids: ["a", "b", "c", "d"], pinned: [] });
   try {
     const now = Date.now();
     f.list.byId.a.updatedAt = now - 1000;
     f.list.byId.b.updatedAt = now;
-    f.list.byId.c.updatedAt = now - 2 * 86400000;
+    f.list.byId.c.updatedAt = now - 4 * 86400000;
+    f.list.byId.d.updatedAt = now - 2 * 86400000;
     f.render();
     const rows = (node) =>
       f
         .nodes(node)
         .filter((n) => n.props.className === "gp-row")
         .map((n) => n.props["data-session"]);
+    assert.equal(
+      f.find((n) => n.props["data-tab"] === "pins").props["aria-selected"],
+      true,
+    );
+    assert.equal(
+      f.nodes().some((n) => n.props.className === "gp-group gp-recent"),
+      false,
+    );
+    f.tab("recent");
+    assert.equal(f.saved().tab, "recent");
     const recent = f.find((n) => n.props.className === "gp-group gp-recent");
-    assert.equal(recent.children[0].children[0].children[0], "recentSessions");
-    assert.deepEqual(rows(recent), ["b", "a"]);
+    assert.deepEqual(rows(recent), ["b", "a", "d"]);
     const workspace = f.find((n) => n.props.className === "gp-group");
     assert.deepEqual(rows(workspace), ["c"]);
     assert.equal(f.row("a").props.draggable, false);
@@ -1668,10 +1695,10 @@ test("sessions touched today sit in a recent section above the workspaces", () =
   }
 });
 
-test("sessions from earlier days return to their own workspace", () => {
+test("sessions older than the recent window return to their own workspace", () => {
   const f = setup({ ids: ["a", "b"], pinned: [] });
   try {
-    const before = Date.now() - 2 * 86400000;
+    const before = Date.now() - 4 * 86400000;
     f.list.byId.a.updatedAt = before;
     f.list.byId.b.updatedAt = before;
     f.render();
@@ -1692,6 +1719,27 @@ test("sessions from earlier days return to their own workspace", () => {
   }
 });
 
+test("sessions inside the working-day window stay recent, older ones do not", () => {
+  const f = setup({ ids: ["a", "b"], pinned: [] });
+  try {
+    const now = Date.now();
+    f.list.byId.a.updatedAt = now - 3600 * 1000;
+    f.list.byId.b.updatedAt = now - 30 * 86400000;
+    f.render();
+    f.tab("recent");
+    const recent = f.find((n) => n.props.className === "gp-group gp-recent");
+    assert.deepEqual(
+      f
+        .nodes(recent)
+        .filter((n) => n.props.className === "gp-row")
+        .map((n) => n.props["data-session"]),
+      ["a"],
+    );
+  } finally {
+    f.dispose();
+  }
+});
+
 test("pinned, archived and blank sessions stay out of the recent section", () => {
   const f = setup({ ids: ["a", "b", "c", "d"], pinned: ["a"] });
   try {
@@ -1700,6 +1748,13 @@ test("pinned, archived and blank sessions stay out of the recent section", () =>
     f.list.byId.c.blank = true;
     f.ws.archivedSessionIds.push("d");
     f.render();
+    assert.equal(
+      f
+        .nodes(f.find((n) => n.props.className === "gp-pins"))
+        .some((n) => n.props["data-session"] === "a"),
+      true,
+    );
+    f.tab("recent");
     const recent = f.find((n) => n.props.className === "gp-group gp-recent");
     assert.deepEqual(
       f
@@ -1707,12 +1762,6 @@ test("pinned, archived and blank sessions stay out of the recent section", () =>
         .filter((n) => n.props.className === "gp-row")
         .map((n) => n.props["data-session"]),
       ["b"],
-    );
-    assert.equal(
-      f
-        .nodes(f.find((n) => n.props.className === "gp-pins"))
-        .some((n) => n.props["data-session"] === "a"),
-      true,
     );
   } finally {
     f.dispose();
@@ -1765,7 +1814,9 @@ test("archive refusal asks before stopping the named work", async () => {
     assert.equal(f.archiveCalls.length, 1);
     assert.equal(f.archiveCalls[0].length, 1, "no stop before confirmation");
 
-    await f.find((node) => node.props.className === "gp-confirm-go").props.onClick();
+    await f
+      .find((node) => node.props.className === "gp-confirm-go")
+      .props.onClick();
     f.render();
     // The call crosses the VM realm, so compare fields rather than prototypes.
     assert.equal(f.archiveCalls[1][0], "a");
@@ -1791,7 +1842,13 @@ test("dismissing the archive prompt changes nothing", async () => {
     const dialog = f.find((node) => node.props.role === "alertdialog");
     await f
       .nodes(dialog)
-      .find((node) => node.props.className !== "gp-confirm-go" && node.children.some((child) => typeof child === "string" && /cancel/i.test(child)))
+      .find(
+        (node) =>
+          node.props.className !== "gp-confirm-go" &&
+          node.children.some(
+            (child) => typeof child === "string" && /cancel/i.test(child),
+          ),
+      )
       .props.onClick();
     f.render();
     assert.equal(

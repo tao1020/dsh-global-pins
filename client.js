@@ -4,6 +4,15 @@ window.__ModuleLoader__.load({
     const React = require("react"),
       h = React.createElement;
     const KEY = "local.global-pins.v1";
+    // How many working days the Recent tab keeps, counting today when today is
+    // a working day.
+    const RECENT_WORKDAYS = 3;
+    // Local public holidays ("YYYY-MM-DD") and make-up working days. A listed
+    // holiday counts as a rest day even on a weekday; a listed make-up counts as
+    // a working day even on a weekend. Refresh the list once a year against the
+    // State Council notice for the coming year.
+    const HOLIDAYS = new Set([]);
+    const MAKEUP_WORKDAYS = new Set([]);
     // Match the shipped IconPinOutlineRegular / IconPinFillRegular artwork.
     function pinIcon(pinned = false) {
       return h(
@@ -151,6 +160,50 @@ window.__ModuleLoader__.load({
       const date = new Date(timestamp);
       return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
     }
+    // The recent tab keeps the last RECENT_WORKDAYS working days, so a
+    // conversation touched on Friday is still findable on Monday morning.
+    function localDayStart(value) {
+      const parts = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(String(value));
+      if (parts)
+        return new Date(
+          Number(parts[1]),
+          Number(parts[2]) - 1,
+          Number(parts[3]),
+        );
+      const date = new Date(value);
+      date.setHours(0, 0, 0, 0);
+      return date;
+    }
+    function isoDay(value) {
+      const date = new Date(value);
+      const month = `${date.getMonth() + 1}`.padStart(2, "0");
+      const day = `${date.getDate()}`.padStart(2, "0");
+      return `${date.getFullYear()}-${month}-${day}`;
+    }
+    function isWorkday(date, calendar) {
+      const key = isoDay(date.getTime());
+      if ((calendar.makeups ?? MAKEUP_WORKDAYS).has(key)) return true;
+      if ((calendar.holidays ?? HOLIDAYS).has(key)) return false;
+      const weekday = date.getDay();
+      return weekday !== 0 && weekday !== 6;
+    }
+    // Start of the window that holds the last `workdays` working days, today
+    // included when today is one. Guarded so a long holiday run still ends.
+    function recentWindowStart(day, workdays = RECENT_WORKDAYS, calendar = {}) {
+      const cursor = localDayStart(day);
+      let counted = 0;
+      for (let step = 0; step < 90 && counted < workdays; step += 1) {
+        if (isWorkday(cursor, calendar)) counted += 1;
+        if (counted < workdays) cursor.setDate(cursor.getDate() - 1);
+      }
+      return cursor;
+    }
+    function withinRecentDays(timestamp, day, workdays = RECENT_WORKDAYS) {
+      const start = recentWindowStart(day, workdays);
+      const end = localDayStart(day);
+      end.setDate(end.getDate() + 1);
+      return timestamp >= start.getTime() && timestamp < end.getTime();
+    }
     function reconcilePins(ids, saved = []) {
       return reconcile(ids, [
         ...ids.filter((id) => !saved.includes(id)),
@@ -168,6 +221,8 @@ window.__ModuleLoader__.load({
     function clean(value) {
       return {
         mode: value?.mode === "manual" ? "manual" : "recent",
+        // Which header tab is open: pinned conversations or today's activity.
+        tab: value?.tab === "recent" ? "recent" : "pins",
         orders: Object.fromEntries(
           Object.entries(value?.orders ?? {}).filter(
             ([k, v]) =>
@@ -183,6 +238,7 @@ window.__ModuleLoader__.load({
       recentSessions: "Recent",
       manual: "Manual order",
       empty: "Pin a conversation or drag it here",
+      emptyRecent: "No conversations in the last 3 working days",
       searchOpen: "Search sessions and content",
       searchPlaceholder: "Search session names or content",
       searching: "Searching session history…",
@@ -194,6 +250,17 @@ window.__ModuleLoader__.load({
       contentDisabled:
         "Message-content search is disabled in this deployment; showing name matches only.",
       searchHint: "↑↓ to select · Enter to open · Esc to close",
+      findOpen: "Find in this conversation",
+      findPlaceholder: "Find in conversation history",
+      findNone: "No matches",
+      findPrev: "Previous match",
+      findNext: "Next match",
+      findClose: "Close find",
+      findMore: "Load older messages",
+      findLoading: "Loading older messages…",
+      findMoreNone: "No older history is left to load.",
+      findFailed: "Could not load older messages",
+      findHint: "Enter next · Shift+Enter previous · Esc close",
       locate: "Jump to current session",
       new: "New session",
       add: "Add workspace",
@@ -240,6 +307,7 @@ window.__ModuleLoader__.load({
       recentSessions: "最近会话",
       manual: "手动排序",
       empty: "置顶会话或拖拽到这里",
+      emptyRecent: "最近三个工作日还没有会话活动",
       searchOpen: "搜索会话和内容",
       searchPlaceholder: "搜索会话名称或内容",
       searching: "正在搜索会话历史…",
@@ -250,6 +318,17 @@ window.__ModuleLoader__.load({
       groupContent: "内容",
       contentDisabled: "此部署未启用消息内容索引，只能匹配会话名称。",
       searchHint: "↑↓ 选择 · Enter 打开 · Esc 关闭",
+      findOpen: "在会话中查找",
+      findPlaceholder: "在会话历史中查找",
+      findNone: "没有匹配",
+      findPrev: "上一处",
+      findNext: "下一处",
+      findClose: "关闭查找",
+      findMore: "加载更早的消息",
+      findLoading: "正在加载更早的消息…",
+      findMoreNone: "没有更早的历史可以加载了。",
+      findFailed: "加载更早的消息失败",
+      findHint: "Enter 下一处 · Shift+Enter 上一处 · Esc 关闭",
       locate: "定位当前会话",
       new: "新会话",
       add: "添加工作区",
@@ -287,7 +366,7 @@ window.__ModuleLoader__.load({
       invalidOrder: "保存的排序数据无效",
       orderChanged: "操作期间排序已变化。置顶状态已保存，请重新拖拽排序。",
     };
-    const css = `.gp{min-height:0;overflow:auto;padding:8px;font:inherit;color:var(--dsw-alias-label-primary);flex:1}.gp button,.gp input,.gp select{font:inherit;color:inherit}.gp button{cursor:pointer;background:transparent;border:0;border-radius:7px;padding:6px}.gp button:hover,.gp-row:hover,.gp-row[data-selected=true]{background:var(--dsw-alias-bg-layer-2)}.gp .gp-title:hover{background:transparent}.gp button:focus-visible,.gp input:focus-visible,.gp select:focus-visible{outline:2px solid currentColor;outline-offset:1px}.gp-header{display:flex;align-items:center;gap:4px;margin:12px 0 5px}.gp-header strong{flex:1;font-size:13px;color:var(--dsw-alias-label-secondary)}.gp input,.gp select{box-sizing:border-box;max-width:100%;background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l1);border-radius:6px;padding:5px}.gp-row{display:flex;align-items:center;min-height:36px;border-radius:8px;gap:2px}.gp-title{flex:1;text-align:left;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.gp-actions{display:flex;align-items:center}.gp-menu{padding:4px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;display:flex;flex-wrap:wrap}.gp-note{font-size:12px;color:var(--dsw-alias-label-secondary);padding:8px}.gp-error{padding:8px;overflow-wrap:anywhere;border:1px solid currentColor}.gp-drop{min-height:40px;border-radius:8px}.gp-group{margin-top:12px}.gp-row[draggable=true]{cursor:grab}.gp-sort{position:relative}.gp-sort summary{list-style:none;cursor:pointer;border-radius:7px;padding:4px 8px;font-size:20px;line-height:1}.gp-sort summary::-webkit-details-marker{display:none}.gp-sort summary:hover{background:var(--dsw-alias-bg-layer-2)}.gp-sort summary:focus-visible{outline:2px solid currentColor}.gp-sort-options{position:absolute;right:0;top:100%;z-index:10;min-width:160px;padding:5px;background:var(--dsw-alias-bg-overlay);border:1px solid var(--dsw-alias-border-l1);border-radius:12px}.gp-sort-options button{display:flex;justify-content:space-between;gap:20px;width:100%;text-align:left;padding:9px}.gp-sort-options span{width:1em}.gp-search-open{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0}.gp-find{position:fixed;inset:0;z-index:50;display:flex;align-items:flex-start;justify-content:center;padding:12vh 16px 16px;background:rgba(0,0,0,.28)}.gp-find-panel{display:flex;flex-direction:column;width:min(680px,100%);max-height:64vh;background:var(--dsw-alias-bg-overlay);border:1px solid var(--dsw-alias-border-l1);border-radius:14px;box-shadow:0 12px 40px rgba(0,0,0,.25);overflow:hidden}.gp-find-input{margin:10px;padding:9px 11px;border:1px solid var(--dsw-alias-border-l1);border-radius:9px;background:var(--dsw-alias-bg-base)}.gp-find-results{overflow:auto;padding:0 6px 6px}.gp-find-row{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"title where" "snippet snippet";gap:2px 10px;width:100%;padding:8px 10px;border-radius:8px;text-align:left}.gp-find-row[data-active=true]{background:var(--dsw-alias-bg-layer-2)}.gp-find-title{grid-area:title;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.gp-find-where{grid-area:where;font-size:12px;color:var(--dsw-alias-label-secondary)}.gp-find-snippet{grid-area:snippet;font-size:12px;color:var(--dsw-alias-label-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.gp-find-group{padding:10px 12px 2px;font-size:11px;font-weight:600;letter-spacing:.02em;color:var(--dsw-alias-label-secondary)}.gp-find-status{padding:6px 12px;font-size:12px;color:var(--dsw-alias-label-secondary)}.gp-find-hint{border-top:1px solid var(--dsw-alias-border-l1);padding:7px 12px;font-size:12px;color:var(--dsw-alias-label-secondary)}`;
+    const css = `.gp{min-height:0;overflow:auto;padding:8px;font:inherit;color:var(--dsw-alias-label-primary);flex:1}.gp button,.gp input,.gp select{font:inherit;color:inherit}.gp button{cursor:pointer;background:transparent;border:0;border-radius:7px;padding:6px}.gp button:hover,.gp-row:hover,.gp-row[data-selected=true]{background:var(--dsw-alias-bg-layer-2)}.gp .gp-title:hover{background:transparent}.gp button:focus-visible,.gp input:focus-visible,.gp select:focus-visible{outline:2px solid currentColor;outline-offset:1px}.gp-header{display:flex;align-items:center;gap:4px;margin:12px 0 5px}.gp-header strong{flex:1;font-size:13px;color:var(--dsw-alias-label-secondary)}.gp-tabs{display:flex;flex:1;gap:2px;min-width:0;overflow:hidden}.gp-tab{flex:none;padding:4px 10px;border-radius:7px;border:1px solid transparent;font-size:12px;white-space:nowrap;color:var(--dsw-alias-label-secondary)}.gp-tab[aria-selected=true]{background:var(--dsw-alias-bg-base);border-color:var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary);font-weight:600}.gp-tab:hover{color:var(--dsw-alias-label-primary)}.gp input,.gp select{box-sizing:border-box;max-width:100%;background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l1);border-radius:6px;padding:5px}.gp-row{display:flex;align-items:center;min-height:36px;border-radius:8px;gap:2px}.gp-title{flex:1;text-align:left;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.gp-actions{display:flex;align-items:center}.gp-menu{padding:4px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;display:flex;flex-wrap:wrap}.gp-note{font-size:12px;color:var(--dsw-alias-label-secondary);padding:8px}.gp-error{padding:8px;overflow-wrap:anywhere;border:1px solid currentColor}.gp-drop{min-height:40px;border-radius:8px}.gp-group{margin-top:12px}.gp-row[draggable=true]{cursor:grab}.gp-sort{position:relative}.gp-sort summary{list-style:none;cursor:pointer;border-radius:7px;padding:4px 8px;font-size:20px;line-height:1}.gp-sort summary::-webkit-details-marker{display:none}.gp-sort summary:hover{background:var(--dsw-alias-bg-layer-2)}.gp-sort summary:focus-visible{outline:2px solid currentColor}.gp-sort-options{position:absolute;right:0;top:100%;z-index:10;min-width:160px;padding:5px;background:var(--dsw-specific-menu,#303136f0);background-color:var(--dsw-specific-menu,#303136f0);backdrop-filter:blur(18px) saturate(1.5);-webkit-backdrop-filter:blur(18px) saturate(1.5);border:1px solid var(--dsw-alias-border-l2);border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,.35)}.gp-sort-options button{display:flex;justify-content:space-between;gap:20px;width:100%;text-align:left;padding:9px}.gp-sort-options span{width:1em}.gp-search-open{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0}.gp-find{position:fixed;inset:0;z-index:50;display:flex;align-items:flex-start;justify-content:center;padding:12vh 16px 16px;background:rgba(0,0,0,.28)}.gp-find-panel{display:flex;flex-direction:column;width:min(680px,100%);max-height:64vh;background:var(--dsw-alias-bg-overlay);border:1px solid var(--dsw-alias-border-l1);border-radius:14px;box-shadow:0 12px 40px rgba(0,0,0,.25);overflow:hidden}.gp-find-input{margin:10px;padding:9px 11px;border:1px solid var(--dsw-alias-border-l1);border-radius:9px;background:var(--dsw-alias-bg-base)}.gp-find-results{overflow:auto;padding:0 6px 6px}.gp-find-row{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"title where" "snippet snippet";gap:2px 10px;width:100%;padding:8px 10px;border-radius:8px;text-align:left}.gp-find-row[data-active=true]{background:var(--dsw-alias-bg-layer-2)}.gp-find-title{grid-area:title;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.gp-find-where{grid-area:where;font-size:12px;color:var(--dsw-alias-label-secondary)}.gp-find-snippet{grid-area:snippet;font-size:12px;color:var(--dsw-alias-label-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.gp-find-group{padding:10px 12px 2px;font-size:11px;font-weight:600;letter-spacing:.02em;color:var(--dsw-alias-label-secondary)}.gp-find-status{padding:6px 12px;font-size:12px;color:var(--dsw-alias-label-secondary)}.gp-find-hint{border-top:1px solid var(--dsw-alias-border-l1);padding:7px 12px;font-size:12px;color:var(--dsw-alias-label-secondary)}`;
     function Browser(p) {
       const { t, api } = p,
         list = p.useSessions((s) => s),
@@ -571,11 +650,10 @@ window.__ModuleLoader__.load({
         ws.pinnedSessionIds.filter((id) => !archives.has(id)),
         "pins",
       );
-      // Sessions touched today stay in one recent bucket above the workspace
-      // groups, then fall back to their own workspace on the next local day.
-      // The list snapshot carries no creation time, so today's activity is the
-      // durable signal available to the plugin.
-      const today = dayKey(day);
+      // Sessions touched in the last RECENT_WORKDAYS working days stay in one recent bucket
+      // above the workspace groups, then fall back to their own workspace once
+      // that window passes. The list snapshot carries no creation time, so the
+      // update time is the durable signal available to the plugin.
       const recentIds = recent(
         list.ids.filter(
           (id) =>
@@ -584,7 +662,7 @@ window.__ModuleLoader__.load({
             !pins.has(id) &&
             !archives.has(id) &&
             byId[id].updatedAt != null &&
-            dayKey(byId[id].updatedAt) === today,
+            withinRecentDays(byId[id].updatedAt, day),
         ),
         byId,
       );
@@ -1126,9 +1204,7 @@ window.__ModuleLoader__.load({
                       title: t(archived ? "restore" : "archive"),
                       "aria-label": t(archived ? "restore" : "archive"),
                       onClick: () =>
-                        run(() =>
-                          archived ? api.restore(id) : archive(id),
-                        ),
+                        run(() => (archived ? api.restore(id) : archive(id))),
                     },
                     archiveIcon(),
                   ),
@@ -1234,7 +1310,7 @@ window.__ModuleLoader__.load({
           null,
           css +
             `
-.gp-row-wrap{position:relative}.gp-row-menu{position:absolute;right:0;top:100%;z-index:20;min-width:150px;display:flex;flex-direction:column;background:var(--dsw-alias-bg-overlay)}.gp-row-menu button{text-align:left}.gp-actions button{color:var(--dsw-alias-label-tertiary)}.gp-actions button:hover{color:var(--dsw-alias-label-primary)}
+.gp-row-wrap{position:relative}.gp-row-menu{position:absolute;right:0;top:100%;z-index:20;min-width:150px;display:flex;flex-direction:column;background:var(--dsw-specific-menu,#303136f0);background-color:var(--dsw-specific-menu,#303136f0);backdrop-filter:blur(18px) saturate(1.5);-webkit-backdrop-filter:blur(18px) saturate(1.5);border:1px solid var(--dsw-alias-border-l2);border-radius:10px;box-shadow:0 12px 32px rgba(0,0,0,.35)}.gp-row-menu button{text-align:left}.gp-actions button{color:var(--dsw-alias-label-tertiary)}.gp-actions button:hover{color:var(--dsw-alias-label-primary)}
 .gp-rename{display:flex;align-items:center;flex:1;min-width:0}.gp-rename input{min-width:0;width:100%;flex:1}.gp-actions{display:flex;align-items:center;justify-content:flex-end;flex:none;min-width:48px}.gp-row-actions{display:inline-flex;align-items:center}.gp-actions button{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;padding:0}.gp-actions svg{flex:none;display:block}.gp-spin{display:none;align-items:center;justify-content:center;width:24px;height:24px;color:var(--dsw-alias-label-tertiary)}.gp-row[data-running=true] .gp-spin{display:inline-flex}.gp-row[data-running=true] .gp-row-actions{display:none}.gp-row[data-running=true]:hover .gp-spin,.gp-row[data-running=true]:focus-within .gp-spin{display:none}.gp-row[data-running=true]:hover .gp-row-actions,.gp-row[data-running=true]:focus-within .gp-row-actions{display:inline-flex}.gp-spin svg{animation:gp-spin-frame 1s linear infinite}@keyframes gp-spin-frame{to{transform:rotate(360deg)}}@media (prefers-reduced-motion:reduce){.gp-spin svg{animation:none}}
 .gp-completed{width:6px;height:6px;flex:none;border-radius:50%;margin:0 5px;background:var(--dsw-alias-state-success-primary)}
 .gp-row,.gp-drop,.gp-group{position:relative}
@@ -1243,7 +1319,7 @@ window.__ModuleLoader__.load({
 .gp [data-drop="before"]::before{top:-1px}.gp [data-drop="before"]::after{top:-3px}
 .gp [data-drop="after"]::before,.gp [data-drop="end"]::before{bottom:-1px}
 .gp [data-drop="after"]::after,.gp [data-drop="end"]::after{bottom:-3px}
-.gp{font-size:13px}.gp-header strong{font-size:12px}.gp-row{min-height:32px}.gp-header{background:rgba(127,127,127,.13);backdrop-filter:blur(8px);border-radius:7px;padding:2px 6px}.gp-pins{display:flex;flex-direction:column}.gp-group{margin-top:8px;padding-top:0}.gp-recent{margin-top:8px}.gp-header{margin:6px 0 3px;padding:2px 6px}.gp-locate{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0}.gp-locate:disabled{opacity:.4;cursor:default}.gp-row[data-flash=true]{animation:gp-flash 1.4s ease-out}@keyframes gp-flash{0%,55%{background:var(--dsw-alias-bg-layer-3)}100%{background:transparent}}@media (prefers-reduced-motion:reduce){.gp-row[data-flash=true]{animation:none}}
+.gp{font-size:13px}.gp-header strong{font-size:11px;font-weight:600;letter-spacing:.05em;text-transform:none;color:var(--dsw-alias-label-secondary)}.gp-row{min-height:32px}.gp-header{background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l2);border-radius:8px;padding:3px 8px}.gp-header+.gp-row{margin-top:2px}.gp-group+.gp-group,.gp-pins+.gp-group{margin-top:14px}.gp-pins{display:flex;flex-direction:column}.gp-group{margin-top:8px;padding-top:0}.gp-recent{margin-top:8px}.gp-header{margin:8px 0 4px;padding:3px 8px}.gp-toolbar{background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l2);border-radius:8px;padding:3px 6px}.gp-toolbar strong{font-size:12px}.gp-locate{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0}.gp-locate:disabled{opacity:.4;cursor:default}.gp-row[data-flash=true]{animation:gp-flash 1.4s ease-out}@keyframes gp-flash{0%,55%{background:var(--dsw-alias-bg-layer-3)}100%{background:transparent}}@media (prefers-reduced-motion:reduce){.gp-row[data-flash=true]{animation:none}}
 .gp-confirm{width:min(460px,100%);max-height:none}.gp-confirm-list{margin:0;padding:0 14px;list-style:none;display:flex;flex-direction:column;gap:6px}.gp-confirm-items{margin:4px 0 0;padding-left:16px;list-style:disc;font-size:12px;color:var(--dsw-alias-label-secondary)}.gp-confirm-actions{display:flex;justify-content:flex-end;gap:8px;padding:10px 12px 12px;border-top:1px solid var(--dsw-alias-border-l1)}.gp-confirm-actions button{border:1px solid var(--dsw-alias-border-l1);border-radius:8px;padding:6px 14px}.gp-confirm-go{font-weight:600;border-color:currentColor}
 `,
         ),
@@ -1327,7 +1403,7 @@ window.__ModuleLoader__.load({
           ),
         h(
           "div",
-          { className: "gp-header" },
+          { className: "gp-header gp-toolbar" },
           h(
             "button",
             {
@@ -1339,7 +1415,32 @@ window.__ModuleLoader__.load({
             },
             pinsOpen ? "▾" : "▸",
           ),
-          h("strong", null, t("pins")),
+          h(
+            "div",
+            { className: "gp-tabs", role: "tablist" },
+            [
+              ["pins", t("pins")],
+              ["recent", t("recentSessions")],
+            ].map(([id, label]) =>
+              h(
+                "button",
+                {
+                  key: id,
+                  type: "button",
+                  role: "tab",
+                  "data-tab": id,
+                  className: "gp-tab",
+                  "aria-selected": prefs.tab === id,
+                  title: label,
+                  onClick: () => {
+                    if (prefsRef.current.tab !== id)
+                      save({ ...prefsRef.current, tab: id });
+                  },
+                },
+                label,
+              ),
+            ),
+          ),
           h(
             "button",
             {
@@ -1421,7 +1522,7 @@ window.__ModuleLoader__.load({
                           byId,
                         );
                       }
-                      save({ mode, orders });
+                      save({ ...prefsRef.current, mode, orders });
                     },
                   },
                   t(mode),
@@ -1436,6 +1537,7 @@ window.__ModuleLoader__.load({
           ),
         ),
         pinsOpen &&
+          prefs.tab === "pins" &&
           h(
             "div",
             {
@@ -1453,19 +1555,17 @@ window.__ModuleLoader__.load({
                 : h("div", { className: "gp-note" }, t("empty")),
             ),
           ),
-        recentIds.length > 0 &&
+        pinsOpen &&
+          prefs.tab === "recent" &&
           h(
             "section",
             {
               className: "gp-group gp-recent",
               "aria-label": t("recentSessions"),
             },
-            h(
-              "div",
-              { className: "gp-header" },
-              h("strong", null, t("recentSessions")),
-            ),
-            recentIds.map((id) => row(id, "recent", recentIds, true)),
+            recentIds.length > 0
+              ? recentIds.map((id) => row(id, "recent", recentIds, true))
+              : h("div", { className: "gp-note" }, t("emptyRecent")),
           ),
         h(
           "div",
@@ -1723,11 +1823,7 @@ window.__ModuleLoader__.load({
                           "ul",
                           { className: "gp-confirm-items" },
                           entry.items.map((item, itemIndex) =>
-                            h(
-                              "li",
-                              { key: itemIndex },
-                              item.label || item.id,
-                            ),
+                            h("li", { key: itemIndex }, item.label || item.id),
                           ),
                         )
                       : null,
@@ -1769,6 +1865,364 @@ window.__ModuleLoader__.load({
           ),
       );
     }
+    // ---- Find inside one conversation -------------------------------------
+    // Searches the rendered transcript the way the browser's own find bar
+    // would, marks every hit, and scrolls between them. Matches are painted
+    // with the CSS Custom Highlight API, because rewriting React-owned text
+    // with <mark> would be wiped by the next render.
+    const MATCH_LIMIT = 300,
+      HL_ALL = "gp-find",
+      HL_CURRENT = "gp-find-current",
+      FIND_CSS = `.gp-find-open{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer}.gp-find-open:hover{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}.gp-findbar{position:fixed;z-index:70;width:min(330px,calc(100vw - 16px));display:flex;flex-wrap:wrap;align-items:center;gap:4px;padding:8px;background:var(--dsw-alias-bg-overlay);border:1px solid var(--dsw-alias-border-l1);border-radius:10px;box-shadow:0 10px 30px rgba(0,0,0,.22)}.gp-findbar input{flex:1;min-width:0;padding:5px 8px;border-radius:6px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px}.gp-find-count{font-size:12px;color:var(--dsw-alias-label-secondary);min-width:42px;text-align:center}.gp-findbar button{border:0;background:transparent;color:var(--dsw-alias-label-secondary);border-radius:6px;padding:3px 7px;cursor:pointer;font:inherit;font-size:12px}.gp-findbar button:hover:enabled{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}.gp-findbar button:disabled{opacity:.4;cursor:default}.gp-find-note,.gp-find-hint{flex-basis:100%;font-size:11px;color:var(--dsw-alias-label-secondary)}::highlight(gp-find){background-color:rgba(250,204,21,.38);color:inherit}::highlight(gp-find-current){background-color:rgba(249,115,22,.78);color:#111}`;
+
+    // Case-insensitive, non-overlapping hits in display order.
+    function findMatches(text, query) {
+      const haystack = text.toLowerCase(),
+        needle = query.toLowerCase(),
+        out = [];
+      if (!needle) return out;
+      let at = haystack.indexOf(needle);
+      while (at !== -1) {
+        out.push(at);
+        at = haystack.indexOf(needle, at + needle.length);
+      }
+      return out;
+    }
+
+    // Cycle a match index so Up/Down wrap around the list.
+    function stepMatch(index, total, delta) {
+      if (!total) return 0;
+      return (((index + delta) % total) + total) % total;
+    }
+
+    function highlightRegistry() {
+      return typeof Highlight === "function" &&
+        typeof CSS !== "undefined" &&
+        CSS.highlights
+        ? CSS.highlights
+        : null;
+    }
+
+    function clearHighlights() {
+      const registry = highlightRegistry();
+      if (!registry) return;
+      try {
+        registry.delete(HL_ALL);
+        registry.delete(HL_CURRENT);
+      } catch {
+        // The registry is best-effort decoration; losing it never blocks find.
+      }
+    }
+
+    function paintHighlights(ranges, index) {
+      const registry = highlightRegistry();
+      if (!registry) return;
+      try {
+        registry.set(HL_ALL, new Highlight(...ranges));
+        registry.set(
+          HL_CURRENT,
+          ranges[index] ? new Highlight(ranges[index]) : new Highlight(),
+        );
+      } catch {
+        clearHighlights();
+      }
+    }
+
+    // Chat rows carry data-chat-node-key, and the transcript is the
+    // conversation.chat.flow slot. Both are internal attributes: read them
+    // defensively and degrade to "no matches" when a future version renames
+    // them.
+    function transcriptRoot() {
+      const flow = document.querySelector(
+        '[data-slot="conversation.chat.flow"]',
+      );
+      if (flow) return flow;
+      const node = document.querySelector("[data-chat-node-key]");
+      return node ? node.parentElement : null;
+    }
+
+    function transcriptLength() {
+      const root = transcriptRoot();
+      return root ? root.textContent.length : 0;
+    }
+
+    function collectMatches(query, limit) {
+      const root = transcriptRoot();
+      if (!root || !query) return [];
+      const ranges = [];
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+        acceptNode(text) {
+          const parent = text.parentElement;
+          if (!parent) return NodeFilter.FILTER_REJECT;
+          const tag = parent.tagName;
+          if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT")
+            return NodeFilter.FILTER_REJECT;
+          if (!text.data.trim()) return NodeFilter.FILTER_REJECT;
+          if (parent.closest("[data-gp-find-ui]"))
+            return NodeFilter.FILTER_REJECT;
+          return NodeFilter.FILTER_ACCEPT;
+        },
+      });
+      for (
+        let node = walker.nextNode();
+        node && ranges.length < limit;
+        node = walker.nextNode()
+      ) {
+        for (const at of findMatches(node.data, query)) {
+          const range = document.createRange();
+          range.setStart(node, at);
+          range.setEnd(node, at + query.length);
+          ranges.push(range);
+          if (ranges.length >= limit) return ranges;
+        }
+      }
+      return ranges;
+    }
+
+    function nextPaint() {
+      return new Promise((resolve) => {
+        if (typeof requestAnimationFrame !== "function") {
+          setTimeout(resolve, 50);
+          return;
+        }
+        requestAnimationFrame(() => requestAnimationFrame(resolve));
+      });
+    }
+
+    function scrollToRange(range) {
+      const element = range?.startContainer?.parentElement;
+      const target = element?.closest("[data-chat-node-key]") || element;
+      if (target?.scrollIntoView)
+        target.scrollIntoView({ block: "center", behavior: "smooth" });
+    }
+
+    function SessionFind(p) {
+      const { t, api } = p,
+        anchor = React.useRef(null),
+        field = React.useRef(null),
+        ranges = React.useRef([]),
+        indexRef = React.useRef(0),
+        openRef = React.useRef(false);
+      const [open, setOpen] = React.useState(false),
+        [query, setQuery] = React.useState(""),
+        [match, setMatch] = React.useState({ total: 0, index: 0 }),
+        [note, setNote] = React.useState(""),
+        [tick, setTick] = React.useState(0),
+        [box, setBox] = React.useState(null);
+      openRef.current = open;
+
+      function paint(index, scroll = true) {
+        const total = ranges.current.length;
+        if (!total) {
+          clearHighlights();
+          indexRef.current = 0;
+          setMatch({ total: 0, index: 0 });
+          return;
+        }
+        const at = stepMatch(index, total, 0);
+        indexRef.current = at;
+        setMatch({ total, index: at });
+        paintHighlights(ranges.current, at);
+        if (scroll) scrollToRange(ranges.current[at]);
+      }
+
+      function close() {
+        setOpen(false);
+        ranges.current = [];
+        indexRef.current = 0;
+        setMatch({ total: 0, index: 0 });
+        setNote("");
+        clearHighlights();
+      }
+
+      function show() {
+        const el = anchor.current;
+        if (el) {
+          const rect = el.getBoundingClientRect();
+          setBox({
+            top: Math.round(rect.bottom + 6),
+            right: Math.round(Math.max(8, window.innerWidth - rect.right)),
+          });
+        }
+        setOpen(true);
+        requestAnimationFrame(() => {
+          field.current?.focus();
+          field.current?.select();
+        });
+      }
+
+      React.useEffect(() => {
+        if (!open) return;
+        const term = query.trim();
+        if (!term) {
+          ranges.current = [];
+          indexRef.current = 0;
+          setMatch({ total: 0, index: 0 });
+          clearHighlights();
+          return;
+        }
+        const timer = setTimeout(() => {
+          ranges.current = collectMatches(term, MATCH_LIMIT);
+          paint(0);
+        }, 140);
+        return () => clearTimeout(timer);
+      }, [open, query, tick]);
+
+      React.useEffect(() => {
+        function onKey(e) {
+          // Cmd/Ctrl+F belongs to this conversation while it is open.
+          if (
+            (e.metaKey || e.ctrlKey) &&
+            !e.altKey &&
+            !e.shiftKey &&
+            e.key.toLowerCase() === "f"
+          ) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (openRef.current) {
+              field.current?.focus();
+              field.current?.select();
+            } else show();
+            return;
+          }
+          if (e.key === "Escape" && openRef.current) {
+            e.preventDefault();
+            e.stopPropagation();
+            close();
+          }
+        }
+        window.addEventListener("keydown", onKey, true);
+        return () => {
+          window.removeEventListener("keydown", onKey, true);
+          clearHighlights();
+        };
+      }, []);
+
+      async function loadOlder() {
+        setNote(t("findLoading"));
+        const before = transcriptLength();
+        try {
+          await api.loadOlder(p.sessionId);
+          // The transcript repaints asynchronously; measure after it settles so
+          // a page that did arrive is never reported as "nothing left".
+          await nextPaint();
+          setTick((n) => n + 1);
+          setNote(transcriptLength() === before ? t("findMoreNone") : "");
+        } catch (e) {
+          setNote(`${t("findFailed")}: ${e?.message ?? e}`);
+        }
+      }
+
+      return h(
+        React.Fragment,
+        null,
+        h(
+          "button",
+          {
+            ref: anchor,
+            type: "button",
+            className: "gp-find-open",
+            title: t("findOpen"),
+            "aria-label": t("findOpen"),
+            "aria-expanded": open,
+            onClick: () => (openRef.current ? close() : show()),
+          },
+          h(
+            "svg",
+            {
+              width: 15,
+              height: 15,
+              viewBox: "0 0 16 16",
+              fill: "none",
+              "aria-hidden": "true",
+              focusable: "false",
+            },
+            h("circle", {
+              cx: 7,
+              cy: 7,
+              r: 4.6,
+              stroke: "currentColor",
+              strokeWidth: 1.4,
+            }),
+            h("path", {
+              d: "M10.6 10.6L14 14",
+              stroke: "currentColor",
+              strokeWidth: 1.4,
+              strokeLinecap: "round",
+            }),
+          ),
+        ),
+        open &&
+          h(
+            "div",
+            {
+              className: "gp-findbar",
+              "data-gp-find-ui": "",
+              role: "dialog",
+              "aria-label": t("findOpen"),
+              style: box ?? undefined,
+            },
+            h("input", {
+              ref: field,
+              value: query,
+              placeholder: t("findPlaceholder"),
+              "aria-label": t("findPlaceholder"),
+              onChange: (e) => setQuery(e.currentTarget.value),
+              onKeyDown: (e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  paint(indexRef.current + (e.shiftKey ? -1 : 1));
+                }
+              },
+            }),
+            h(
+              "span",
+              { className: "gp-find-count", "aria-live": "polite" },
+              match.total ? `${match.index + 1}/${match.total}` : t("findNone"),
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                title: t("findPrev"),
+                "aria-label": t("findPrev"),
+                disabled: match.total === 0,
+                onClick: () => paint(indexRef.current - 1),
+              },
+              "↑",
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                title: t("findNext"),
+                "aria-label": t("findNext"),
+                disabled: match.total === 0,
+                onClick: () => paint(indexRef.current + 1),
+              },
+              "↓",
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                title: t("findClose"),
+                "aria-label": t("findClose"),
+                onClick: close,
+              },
+              "✕",
+            ),
+            note ? h("div", { className: "gp-find-note" }, note) : null,
+            h(
+              "button",
+              { type: "button", className: "gp-find-more", onClick: loadOlder },
+              t("findMore"),
+            ),
+            h("div", { className: "gp-find-hint" }, t("findHint")),
+          ),
+      );
+    }
+
     return {
       inject: [
         "slots",
@@ -1781,6 +2235,43 @@ window.__ModuleLoader__.load({
       ],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register("local.globalPins", { en, zh }));
+        ctx.effect(() => {
+          if (typeof document === "undefined") return;
+          if (
+            !document.querySelector(
+              'style[data-plugin-css="local-global-pins-find"]',
+            )
+          ) {
+            const style = document.createElement("style");
+            style.setAttribute("data-plugin-css", "local-global-pins-find");
+            style.textContent = FIND_CSS;
+            document.head.append(style);
+          }
+          return () => {
+            document
+              .querySelector('style[data-plugin-css="local-global-pins-find"]')
+              ?.remove();
+          };
+        });
+        ctx.slots.inject("conversation.session.header.utilities", () =>
+          ctx.slots.register(
+            {
+              name: "conversation.session.header.utilities",
+              id: "local-global-pins-find",
+              order: -20,
+              locale: "local.globalPins",
+              inject: () => ({
+                api: {
+                  loadOlder: async (sessionId) => {
+                    const binding = ctx.sessions.binding(sessionId);
+                    if (binding) await binding.session.loadOlder();
+                  },
+                },
+              }),
+            },
+            SessionFind,
+          ),
+        );
         ctx.slots.inject("sidebar.workspaces", () =>
           ctx.slots.register(
             {
@@ -1831,6 +2322,8 @@ window.__ModuleLoader__.load({
         );
       },
       test: {
+        findMatches,
+        stepMatch,
         reconcile,
         reconcilePins,
         move,
@@ -1838,6 +2331,10 @@ window.__ModuleLoader__.load({
         clean,
         partition,
         dayKey,
+        isoDay,
+        isWorkday,
+        recentWindowStart,
+        withinRecentDays,
       },
     };
   },
