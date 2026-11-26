@@ -18,8 +18,19 @@ vm.runInNewContext(
     },
   },
 );
-const { reconcile, reconcilePins, move, recent, clean, partition, dayKey } =
-  plugin.test;
+const {
+  reconcile,
+  reconcilePins,
+  move,
+  recent,
+  clean,
+  partition,
+  dayKey,
+  isoDay,
+  isWorkday,
+  recentWindowStart,
+  withinRecentDays,
+} = plugin.test;
 test("new pins prepend; unpin then repin regains first place", () => {
   assert.deepEqual(plain(reconcilePins(["new", "a", "b"], ["b", "a"])), [
     "new",
@@ -88,11 +99,23 @@ test("inputs never mutated", () => {
   reconcile(ids, ["a"]);
   assert.deepEqual(ids, ["b", "a"]);
 });
+test("find matches ignore case and never overlap", () => {
+  const { findMatches, stepMatch } = plugin.test;
+  assert.deepEqual([...findMatches("Hello hello HELLO", "hello")], [0, 6, 12]);
+  assert.deepEqual([...findMatches("aaaa", "aa")], [0, 2]);
+  assert.deepEqual([...findMatches("abc", "")], []);
+  assert.equal(stepMatch(0, 3, -1), 2);
+  assert.equal(stepMatch(2, 3, 1), 0);
+  assert.equal(stepMatch(5, 0, 1), 0);
+});
 test("invalid preferences sanitized", () => {
   assert.equal(clean(null).mode, "recent");
+  assert.equal(clean(null).tab, "pins");
+  assert.equal(clean({ tab: "recent" }).tab, "recent");
+  assert.equal(clean({ tab: "archived" }).tab, "pins");
   assert.deepEqual(
     plain(clean({ mode: "evil", orders: { bad: [3], ok: ["a"] } })),
-    { mode: "recent", orders: { ok: ["a"] } },
+    { mode: "recent", tab: "pins", orders: { ok: ["a"] } },
   );
 });
 test("packaged metadata and runtime exports exist", () => {
@@ -121,4 +144,58 @@ test("dayKey buckets timestamps by the local calendar day", () => {
   const nextDay = new Date(2026, 10, 12, 0, 5).getTime();
   assert.equal(dayKey(early), dayKey(late));
   assert.notEqual(dayKey(late), dayKey(nextDay));
+});
+
+test("weekends are rest days unless make-up workday is declared", () => {
+  const saturday = new Date(2026, 11, 5);
+  const sunday = new Date(2026, 11, 6);
+  const monday = new Date(2026, 11, 7);
+  assert.equal(isoDay(saturday.getTime()), "2026-12-05");
+  assert.equal(isWorkday(saturday, {}), false);
+  assert.equal(isWorkday(sunday, {}), false);
+  assert.equal(isWorkday(monday, {}), true);
+  assert.equal(isWorkday(saturday, { makeups: new Set(["2026-12-05"]) }), true);
+  assert.equal(isWorkday(monday, { holidays: new Set(["2026-12-07"]) }), false);
+});
+
+test("the recent window counts three working days back from today", () => {
+  const wednesday = new Date(2026, 11, 2);
+  assert.equal(
+    isoDay(recentWindowStart(wednesday, 3, {}).getTime()),
+    "2026-11-30",
+  );
+  const sunday = new Date(2026, 11, 6);
+  assert.equal(
+    isoDay(recentWindowStart(sunday, 3, {}).getTime()),
+    "2026-12-02",
+  );
+});
+
+test("holidays stretch the window and make-up workdays shorten it", () => {
+  const wednesday = new Date(2026, 11, 2);
+  assert.equal(
+    isoDay(
+      recentWindowStart(wednesday, 3, {
+        holidays: new Set(["2026-11-30"]),
+      }).getTime(),
+    ),
+    "2026-11-27",
+  );
+  const sunday = new Date(2026, 11, 6);
+  assert.equal(
+    isoDay(
+      recentWindowStart(sunday, 3, {
+        makeups: new Set(["2026-12-05"]),
+      }).getTime(),
+    ),
+    "2026-12-03",
+  );
+});
+
+test("the working-day window includes today's sessions and stops at its start", () => {
+  const wednesday = new Date(2026, 11, 2, 15, 0, 0);
+  const start = recentWindowStart(wednesday, 3, {});
+  assert.equal(withinRecentDays(wednesday.getTime(), "2026-12-2", 3), true);
+  assert.equal(withinRecentDays(start.getTime(), "2026-12-2", 3), true);
+  assert.equal(withinRecentDays(start.getTime() - 1000, "2026-12-2", 3), false);
 });
