@@ -13,13 +13,13 @@ A standalone DSH bundle for the `sidebar.workspaces` public slot. It replaces th
 Install the prebuilt release in DeepSeek Harness using this package URL:
 
 ```text
-https://github.com/tao1020/dsh-global-pins/releases/download/v1.0.6/local-global-pins-1.0.6.tgz
+https://github.com/tao1020/dsh-global-pins/releases/download/v1.1.0/local-global-pins-1.1.0.tgz
 ```
 
 Or with the Harness CLI:
 
 ```sh
-dsh plugin add https://github.com/tao1020/dsh-global-pins/releases/download/v1.0.6/local-global-pins-1.0.6.tgz
+dsh plugin add https://github.com/tao1020/dsh-global-pins/releases/download/v1.1.0/local-global-pins-1.1.0.tgz
 ```
 
 Tested with DeepSeek Harness `0.2.1-rc.5`. No build step or npm account is required. The package keeps its original `@local/global-pins` identity so existing local installations update rather than install a second copy.
