@@ -1,3 +1,36 @@
+# v1.1.0
+
+- The sidebar header is now one banded toolbar with a "Global pins" / "Recent" tab pair, so the two
+  lists read as a switch instead of stacked sections. The active tab is an inset pill on the toolbar
+  surface and each section keeps its own bordered heading band below it.
+- Add in-conversation find: a magnifier in the conversation header, or Cmd/Ctrl+F inside a session,
+  searches the open conversation. Matches are painted with the CSS Custom Highlight API, the current
+  match in a second colour; Up/Down or Enter and Shift+Enter step through matches with wraparound, the
+  counter reads n/total, and "load earlier messages" pages older history in when the snapshot does not
+  hold it yet. Escape closes and clears every highlight, switching sessions clears them, and the
+  shortcut never fires while Alt or Shift is held.
+- Search now reaches conversation content, including Chinese text. The plugin keeps its own index in the
+  Host: it reads every session log under the Harness session directory (archived conversations included,
+  subagent runs excluded) on first use, then extends entries incrementally and rescans every 20 seconds.
+  No deployment setting has to be enabled — the previous build depended on the session-query index, which
+  a profile or deployment can switch off, and whose FTS5 `unicode61` tokenizer cannot split Chinese text,
+  so a phrase like `海悦花园` never matched anything.
+- Matching is a case-insensitive substring test, so a Chinese phrase works exactly as typed and English is
+  case-insensitive; several space-separated words must all appear. Queries are clamped to 200 UTF-16 units
+  (was 500, which the Host transport cannot carry reliably).
+- Add an "Include archived" switch at the right end of the search field. It is on by default (archived
+  conversations are findable) and remembered in this browser; with it off, rows archived in the sidebar
+  drop out of both the name and content groups. Archived hits carry an "Archived" chip.
+- Instant name and workspace matches still work while the index is being built; the status line reports
+  indexing progress instead of spinning on "searching" forever. Each search counts the matches in a
+  conversation and orders results by last update, then by hit count.
+- The status area distinguishes building, no matches, failures and (no longer) a disabled index.
+
+All 96 automated tests pass on Node 22 (Electron's bundled runtime), including a new `search.js` suite and
+Host route tests. Verified against this machine's real data: 431 session logs, 202 indexed after excluding
+229 subagent runs, `海悦花园` finds the conversation it was typed in, `TKE` finds 56, `changefeed` finds 20,
+each search takes about 1ms. Not yet validated in the running desktop app.
+
 # v1.0.7
 
 - Archiving a conversation that still owns live work now asks once instead of failing. Harness

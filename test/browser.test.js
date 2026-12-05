@@ -11,7 +11,7 @@ function setup({
   order = ids,
   locale,
   rename = async () => ({ ok: true }),
-  search = async () => ({ ok: true, value: { items: [], hasMore: false } }),
+  search = async () => ({ state: "ready", items: [], truncated: false }),
   archive = null,
 } = {}) {
   let component,
@@ -62,43 +62,79 @@ function setup({
       }
     },
   };
-  vm.runInNewContext(
-    fs.readFileSync(new URL("../client.js", import.meta.url), "utf8"),
-    {
-      window: {
-        __ModuleLoader__: {
-          load(entry) {
-            plugin = entry.factory(() => React);
-          },
+  const searchCalls = [];
+  const fetchStub = async (url, options = {}) => {
+    const target = new URL(String(url), "http://127.0.0.1");
+    const query = target.searchParams.get("q") ?? "";
+    searchCalls.push({ query, signal: options?.signal });
+    const answer = (await search(query, options?.signal)) || {};
+    if (answer.ok === false) {
+      const message =
+        typeof answer.error === "string"
+          ? answer.error
+          : answer.error?.message || "search failed";
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: false, error: message }),
+      };
+    }
+    const value = answer.value ?? answer;
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        state: value.state ?? "ready",
+        items: value.items ?? [],
+        indexed: value.indexed ?? 0,
+        total: value.total ?? 0,
+        chars: value.chars ?? 0,
+        hits: value.hits ?? 0,
+        truncated: Boolean(value.truncated ?? value.hasMore),
+      }),
+    };
+  };
+  const sandbox = {
+    window: {
+      __ModuleLoader__: {
+        load(entry) {
+          plugin = entry.factory(() => React);
         },
-        addEventListener: (event, fn) => listeners.set(event, fn),
-        removeEventListener: (event) => listeners.delete(event),
       },
+      addEventListener: (event, fn) => listeners.set(event, fn),
+      removeEventListener: (event) => listeners.delete(event),
       localStorage: {
         getItem: (key) => storage.get(key) ?? null,
         setItem: (key, value) => storage.set(key, value),
       },
-      AbortController,
-      setTimeout,
-      clearTimeout,
     },
+    localStorage: {
+      getItem: (key) => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, value),
+    },
+    fetch: fetchStub,
+    URL,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+  };
+  // The client runs as a sandboxed script with the same globals a browser tab
+  // gives it: fetch talks to the Host search route, window.localStorage keeps
+  // the archived switch.
+  vm.runInNewContext(
+    fs.readFileSync(new URL("../client.js", import.meta.url), "utf8"),
+    sandbox,
   );
   let messages, injected, header, headerApi;
   const renameCalls = [],
-    openCalls = [],
-    searchCalls = [];
+    openCalls = [];
   const services = {
     uiWorkspace: {
       openSession: (id) => openCalls.push(id),
       startSession: () => {},
     },
-    sessions: {
-      searchResultLimit: 20,
-      search: (query, signal) => {
-        searchCalls.push({ query, signal });
-        return search(query, signal);
-      },
-    },
+    sessions: {},
     workspaces: {},
     remote: new Proxy(
       {},
@@ -1136,11 +1172,9 @@ test("search debounces, keeps local matches first and appends content hits", asy
     assert.equal(f.searchCalls.length, 1);
     assert.equal(f.searchCalls[0].query, "alp");
     resolve({
-      ok: true,
-      value: {
-        items: [{ sessionId: "g", snippet: "gamma alpha snippet" }],
-        hasMore: false,
-      },
+      state: "ready",
+      items: [{ sessionId: "g", snippet: "gamma alpha snippet" }],
+      truncated: false,
     });
     await settle(f);
     assert.deepEqual(
@@ -1174,7 +1208,7 @@ test("Enter opens the highlighted result and closes the overlay", async () => {
   const f = setup({
     ids: ["a", "b", "g"],
     pinned: [],
-    search: async () => ({ ok: true, value: { items: [], hasMore: false } }),
+    search: async () => ({ state: "ready", items: [], truncated: false }),
   });
   try {
     f.list.byId.g.title = "Gamma";
@@ -1200,11 +1234,11 @@ test("Enter opens the highlighted result and closes the overlay", async () => {
   }
 });
 
-test("search reports failures, empty results and hidden archived sessions", async () => {
+test("search reports failures, empty results and archived hits", async () => {
   const failing = setup({
     ids: ["a"],
     pinned: [],
-    search: async () => ({ ok: false, error: { message: "boom" } }),
+    search: async () => ({ ok: false, error: "boom" }),
   });
   try {
     openFind(failing);
@@ -1237,11 +1271,9 @@ test("search reports failures, empty results and hidden archived sessions", asyn
     ids: ["a", "g"],
     pinned: [],
     search: async () => ({
-      ok: true,
-      value: {
-        items: [{ sessionId: "g", snippet: "archived alpha" }],
-        hasMore: false,
-      },
+      state: "ready",
+      items: [{ sessionId: "g", snippet: "archived alpha" }],
+      truncated: false,
     }),
   });
   try {
@@ -1252,28 +1284,52 @@ test("search reports failures, empty results and hidden archived sessions", asyn
     archived.render();
     await wait(SEARCH_WAIT);
     await settle(archived);
-    assert.equal(findRows(archived).length, 0);
+    assert.deepEqual(
+      findRows(archived).map((n) => n.props.key),
+      ["g"],
+      "archived sessions are searchable by default",
+    );
+    assert.ok(
+      archived
+        .nodes(findRows(archived)[0])
+        .some(
+          (n) =>
+            n.props.className === "gp-find-chip" &&
+            n.children[0] === "chipArchived",
+        ),
+      "archived hits are labelled",
+    );
+    const toggle = archived
+      .find((n) => n.props.className === "gp-find-archive")
+      .children.find((n) => n?.type === "input");
+    toggle.props.onChange({ target: { checked: false } });
+    archived.render();
+    assert.equal(
+      findRows(archived).length,
+      0,
+      "turning the switch off hides archived sessions",
+    );
   } finally {
     archived.dispose();
   }
 });
 
-test("a deployment without the content index keeps name matches and explains it", async () => {
+test("a building index reports progress and keeps name matches usable", async () => {
+  let calls = 0;
   const f = setup({
     ids: ["a", "b"],
     pinned: [],
-    search: async () => ({
-      ok: false,
-      error: {
-        message:
-          'session search failed: SessionQueryError: session search is disabled: this deployment configures the session-query index with openAt "never"',
-      },
-    }),
+    search: async () =>
+      ++calls === 1
+        ? { state: "building", indexed: 120, total: 431, items: [] }
+        : {
+            state: "ready",
+            items: [{ sessionId: "a", snippet: "star financial slow query" }],
+          },
   });
   try {
     f.list.byId.a.title = "星富通";
-    f.list.byId.b.title = "星富通慢查询";
-    f.ws.archivedSessionIds = ["b"];
+    f.list.byId.b.title = "unrelated";
     openFind(f);
     findInput(f).props.onChange({ target: { value: "星富通" } });
     f.render();
@@ -1285,14 +1341,35 @@ test("a deployment without the content index keeps name matches and explains it"
       "name matches stay usable",
     );
     const note = f.nodes().find((n) => n.props.className === "gp-find-status");
-    assert.equal(note.children[0], "contentDisabled");
-    assert.match(note.props.title, /session search is disabled/);
+    assert.equal(note.children[0], "searchIndexing");
     assert.equal(
       f
         .nodes()
         .some((n) => n.children[0] === "searchFailed: " + note.props.title),
       false,
-      "a disabled index is not reported as a failure",
+      "a building index is not reported as a failure",
+    );
+    await wait(1300);
+    f.render();
+    await wait(SEARCH_WAIT);
+    await settle(f);
+    await settle(f);
+    assert.equal(f.searchCalls.length, 2, "the overlay polls while indexing");
+    assert.deepEqual(
+      findRows(f).map((n) => n.props.key),
+      ["a"],
+      "polling picks up the ready index",
+    );
+    assert.equal(
+      f
+        .nodes(findRows(f)[0])
+        .some(
+          (n) =>
+            n.props.className === "gp-find-snippet" &&
+            n.children[0] === "star financial slow query",
+        ),
+      true,
+      "content hits appear once the index is ready",
     );
   } finally {
     f.dispose();
@@ -1330,7 +1407,7 @@ test("search clamps the query to the Host contract and strips NUL", async () => 
     f.render();
     await wait(SEARCH_WAIT);
     assert.equal(f.searchCalls.length, 1);
-    assert.equal(f.searchCalls[0].query.length, 500);
+    assert.equal(f.searchCalls[0].query.length, 200);
     assert.equal(f.searchCalls[0].query.includes("\0"), false);
   } finally {
     f.dispose();
@@ -1343,11 +1420,9 @@ test("search dedupes content hits and announces a truncated list", async () => {
     ids,
     pinned: [],
     search: async () => ({
-      ok: true,
-      value: {
-        items: [{ sessionId: "s0", snippet: "duplicate snippet" }],
-        hasMore: false,
-      },
+      state: "ready",
+      items: [{ sessionId: "s0", snippet: "duplicate snippet" }],
+      truncated: true,
     }),
   });
   try {
