@@ -1181,15 +1181,23 @@ test("search debounces, keeps local matches first and appends content hits", asy
       findRows(f).map((n) => n.props.key),
       ["a", "g"],
     );
-    assert.ok(
-      f
-        .nodes(findRows(f)[1])
-        .some(
-          (n) =>
-            n.props.className === "gp-find-snippet" &&
-            n.children[0] === "gamma alpha snippet",
-        ),
+    const snippet = f
+      .nodes(findRows(f)[1])
+      .find((n) => n.props.className === "gp-find-snippet");
+    assert.ok(snippet, "content hit shows a snippet");
+    const textOf = (node) =>
+      typeof node === "string"
+        ? node
+        : Array.isArray(node.children)
+          ? node.children.join("")
+          : (node.children ?? "");
+    assert.equal(snippet.children.map(textOf).join(""), "gamma alpha snippet");
+    const marks = snippet.children.filter(
+      (child) => child && typeof child === "object" && child.type === "mark",
     );
+    assert.equal(marks.length, 1, "the matched term is marked in the snippet");
+    assert.equal(marks[0].props.className, "gp-find-mark");
+    assert.equal(textOf(marks[0]), "alp");
     assert.deepEqual(
       f
         .nodes()
@@ -1199,6 +1207,101 @@ test("search debounces, keeps local matches first and appends content hits", asy
       "results are split by a small group heading",
     );
     assert.equal(findDialog(f).props["aria-label"], "searchOpen");
+  } finally {
+    f.dispose();
+  }
+});
+
+test("search tabs split chats, workspaces and content with their own counts", async () => {
+  const f = setup({
+    ids: ["a", "b", "c"],
+    pinned: [],
+    order: ["a", "b", "c"],
+    search: async () => ({
+      state: "ready",
+      items: [
+        {
+          sessionId: "z",
+          title: "Remote note",
+          cwd: "/tmp/remote",
+          snippet: "work item detail",
+        },
+      ],
+      truncated: false,
+    }),
+  });
+  try {
+    Object.assign(f.list.byId.a, { title: "Quarterly review" });
+    Object.assign(f.list.byId.b, { title: "Groceries list" });
+    Object.assign(f.list.byId.c, { title: "Sunday plan" });
+    openFind(f);
+    findInput(f).props.onChange({ target: { value: "work" } });
+    f.render();
+    await wait(SEARCH_WAIT);
+    await settle(f);
+    const tab = (label) =>
+      f
+        .nodes()
+        .find(
+          (n) => n.props.className === "gp-find-tab" && n.children[0] === label,
+        );
+    const countOf = (label) => {
+      const span = tab(label).children.find(
+        (child) => child?.props?.className === "gp-find-count",
+      );
+      return span ? Number(span.children[0]) : 0;
+    };
+    const rowsOf = () => findRows(f).map((n) => n.props.key);
+    const headers = () =>
+      f
+        .nodes()
+        .filter((n) => n.props.className === "gp-find-group")
+        .map((n) => n.children[0]);
+    assert.deepEqual(
+      ["tabAll", "tabSessions", "tabWorkspaces", "tabContent"].map(countOf),
+      [4, 0, 3, 1],
+      "every tab counts the rows it would show",
+    );
+    assert.deepEqual(rowsOf(), ["a", "b", "c", "z"], "All stacks work first");
+    assert.deepEqual(headers(), ["groupWorkspaces", "groupContent"]);
+
+    tab("tabSessions").props.onClick();
+    f.render();
+    assert.deepEqual(rowsOf(), [], "the chats tab hides other categories");
+    assert.equal(
+      f.nodes().find((n) => n.props.className === "gp-find-status").children[0],
+      "emptyTab",
+      "an empty category says so instead of showing nothing",
+    );
+
+    tab("tabWorkspaces").props.onClick();
+    f.render();
+    assert.deepEqual(rowsOf(), ["a", "b", "c"]);
+    assert.deepEqual(headers(), [], "a single category needs no headings");
+
+    tab("tabContent").props.onClick();
+    f.render();
+    assert.deepEqual(rowsOf(), ["z"]);
+    const snippet = f
+      .nodes()
+      .find((n) => n.props.className === "gp-find-snippet");
+    const mark = snippet.children.find((child) => child?.type === "mark");
+    assert.equal(mark.children.join(""), "work", "the query term is marked");
+    f.find((n) => n.props.className === "gp-find-panel").props.onKeyDown({
+      key: "Enter",
+      preventDefault() {},
+    });
+    assert.deepEqual(f.openCalls, ["z"], "Enter opens this tab's first row");
+
+    f.nodes()
+      .find((n) => n.props.className === "gp-find-tabs")
+      .props.onKeyDown({ key: "ArrowRight", preventDefault() {} });
+    f.render();
+    assert.equal(
+      tab("tabAll").props["aria-selected"],
+      true,
+      "arrow keys cycle the category tabs",
+    );
   } finally {
     f.dispose();
   }

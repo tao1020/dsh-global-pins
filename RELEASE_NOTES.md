@@ -1,3 +1,20 @@
+# v1.2.0
+
+- The search overlay is now a bottom-tabbed palette instead of one merged list: the query field sits on
+  top, results fill the middle, and a row of category tabs (All, Chats, Workspaces, Content) closes the
+  panel. Each tab shows how many rows it holds; picking one shows only that category, and only All keeps
+  the small "Chats"/"Workspaces"/"Content" headings. A category with no hits says so rather than showing
+  an empty list.
+- Workspace-name matches are their own category now, so "chats" means the conversation title matched.
+- Every query term is marked in the result title and snippet with an underline, and arrow keys cycle the
+  tabs while one is focused.
+- Keyboard selection and Enter follow the selected tab instead of the merged list, so opening a result
+  never jumps to a row from another category.
+
+All 97 automated tests pass on Node 22, prettier and syntax checks pass. The new test drives tab counts,
+per-category filtering, the empty-category note, term marking and Enter inside a tab through the VM
+harness; the real layout, tab wrapping at narrow widths and paint still need a desktop look.
+
 # v1.1.0
 
 - The sidebar header is now one banded toolbar with a "Global pins" / "Recent" tab pair, so the two
