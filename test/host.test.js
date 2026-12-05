@@ -1,10 +1,34 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { apply, inject } from "../index.js";
+import { apply, inject, SEARCH_ENDPOINT } from "../index.js";
 
-function setup(failure) {
+function fakeRequest(options = {}) {
+  return {
+    method: options.method ?? "GET",
+    url: options.url ?? `${SEARCH_ENDPOINT}?q=test`,
+    socket: { remoteAddress: options.remoteAddress ?? "127.0.0.1" },
+    headers: { host: "127.0.0.1:49463", ...options.headers },
+  };
+}
+
+function fakeResponse() {
+  const state = { status: 0, headers: {}, body: "" };
+  return {
+    state,
+    writeHead(status, headers) {
+      state.status = status;
+      state.headers = headers ?? {};
+    },
+    end(chunk) {
+      state.body = typeof chunk === "string" ? chunk : "";
+    },
+  };
+}
+
+function setup(failure, persistence = { list: async () => [] }) {
   let tool;
-  let cleanup;
+  const disposers = [];
+  const routes = new Map();
   let disposed = false;
   const calls = [];
   const result = { committed: true };
@@ -15,7 +39,9 @@ function setup(failure) {
   };
   apply({
     effect(callback) {
-      cleanup = callback();
+      const dispose = callback();
+      if (typeof dispose === "function") disposers.push(dispose);
+      return dispose;
     },
     tools: {
       register(value) {
@@ -39,15 +65,33 @@ function setup(failure) {
       rename: method("session.rename"),
       fork: method("session.fork"),
     },
+    sessionPersistence: persistence,
+    webServer: {
+      register(route) {
+        routes.set(route.path, route);
+        return () => routes.delete(route.path);
+      },
+    },
   });
   const execute = (args, signal = new AbortController().signal) =>
     tool.execute(args, { signal });
+  const call = async (options) => {
+    const route = routes.get(SEARCH_ENDPOINT);
+    assert.ok(route, "search route is registered");
+    const response = fakeResponse();
+    await route.handler(fakeRequest(options), response);
+    return response.state;
+  };
   return {
     tool,
     calls,
     result,
     execute,
-    cleanup: () => cleanup(),
+    routes,
+    call,
+    cleanup: () => {
+      for (const dispose of disposers.splice(0)) dispose();
+    },
     isDisposed: () => disposed,
   };
 }
@@ -58,6 +102,8 @@ test("registers one exclusive tool and existing services only", () => {
     "tools",
     "workspaceController",
     "sessionController",
+    "sessionPersistence",
+    "webServer",
   ]);
   assert.equal(tool.name, "global_pins_manage");
   assert.equal(tool.isConcurrencySafe, undefined);
@@ -137,4 +183,40 @@ test("cancelled calls do not mutate", async () => {
     { name: "AbortError" },
   );
   assert.deepEqual(f.calls, []);
+});
+
+test("search route answers loopback same-origin GET only", async () => {
+  const f = setup();
+  const ok = await f.call({
+    url: `${SEARCH_ENDPOINT}?q=${encodeURIComponent("海悦花园")}&limit=5`,
+  });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.headers["cache-control"], "no-store");
+  const payload = JSON.parse(ok.body);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.state, "idle");
+  assert.deepEqual(payload.items, []);
+
+  assert.equal((await f.call({ remoteAddress: "10.0.0.5" })).status, 403);
+  assert.equal(
+    (await f.call({ headers: { "sec-fetch-site": "cross-site" } })).status,
+    403,
+  );
+  assert.equal(
+    (await f.call({ headers: { origin: "http://evil.example" } })).status,
+    403,
+  );
+  assert.equal(
+    (await f.call({ headers: { origin: "http://127.0.0.1:49463" } })).status,
+    200,
+  );
+  assert.equal((await f.call({ method: "POST" })).status, 405);
+  assert.equal((await f.call({ method: "HEAD" })).status, 200);
+});
+
+test("search route is disposed with the plugin", () => {
+  const f = setup();
+  assert.equal(f.routes.has(SEARCH_ENDPOINT), true);
+  f.cleanup();
+  assert.equal(f.routes.has(SEARCH_ENDPOINT), false);
 });

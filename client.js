@@ -4,6 +4,9 @@ window.__ModuleLoader__.load({
     const React = require("react"),
       h = React.createElement;
     const KEY = "local.global-pins.v1";
+    // Host route that serves the plugin's own conversation index. It answers
+    // loopback same-origin requests only; see index.js.
+    const SEARCH_ENDPOINT = "/api/local-global-pins/search";
     // How many working days the Recent tab keeps, counting today when today is
     // a working day.
     const RECENT_WORKDAYS = 3;
@@ -247,8 +250,11 @@ window.__ModuleLoader__.load({
       searchFailed: "Search failed",
       groupSessions: "Sessions",
       groupContent: "Content",
-      contentDisabled:
-        "Message-content search is disabled in this deployment; showing name matches only.",
+      searchIndexing: "Reading stored conversations… {i}/{n}",
+      searchIndexingFirst: "Reading stored conversations…",
+      searchArchived: "Archived",
+      searchArchivedHint: "Also search archived conversations",
+      chipArchived: "Archived",
       searchHint: "↑↓ to select · Enter to open · Esc to close",
       findOpen: "Find in this conversation",
       findPlaceholder: "Find in conversation history",
@@ -316,7 +322,11 @@ window.__ModuleLoader__.load({
       searchFailed: "搜索失败",
       groupSessions: "会话",
       groupContent: "内容",
-      contentDisabled: "此部署未启用消息内容索引，只能匹配会话名称。",
+      searchIndexing: "正在读取全部会话（{i}/{n}）…",
+      searchIndexingFirst: "正在读取全部会话…",
+      searchArchived: "含归档",
+      searchArchivedHint: "同时搜索已归档的会话",
+      chipArchived: "归档",
       searchHint: "↑↓ 选择 · Enter 打开 · Esc 关闭",
       findOpen: "在会话中查找",
       findPlaceholder: "在会话历史中查找",
@@ -366,7 +376,7 @@ window.__ModuleLoader__.load({
       invalidOrder: "保存的排序数据无效",
       orderChanged: "操作期间排序已变化。置顶状态已保存，请重新拖拽排序。",
     };
-    const css = `.gp{min-height:0;overflow:auto;padding:8px;font:inherit;color:var(--dsw-alias-label-primary);flex:1}.gp button,.gp input,.gp select{font:inherit;color:inherit}.gp button{cursor:pointer;background:transparent;border:0;border-radius:7px;padding:6px}.gp button:hover,.gp-row:hover,.gp-row[data-selected=true]{background:var(--dsw-alias-bg-layer-2)}.gp .gp-title:hover{background:transparent}.gp button:focus-visible,.gp input:focus-visible,.gp select:focus-visible{outline:2px solid currentColor;outline-offset:1px}.gp-header{display:flex;align-items:center;gap:4px;margin:12px 0 5px}.gp-header strong{flex:1;font-size:13px;color:var(--dsw-alias-label-secondary)}.gp-tabs{display:flex;flex:1;gap:2px;min-width:0;overflow:hidden}.gp-tab{flex:none;padding:4px 10px;border-radius:7px;border:1px solid transparent;font-size:12px;white-space:nowrap;color:var(--dsw-alias-label-secondary)}.gp-tab[aria-selected=true]{background:var(--dsw-alias-bg-base);border-color:var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary);font-weight:600}.gp-tab:hover{color:var(--dsw-alias-label-primary)}.gp input,.gp select{box-sizing:border-box;max-width:100%;background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l1);border-radius:6px;padding:5px}.gp-row{display:flex;align-items:center;min-height:36px;border-radius:8px;gap:2px}.gp-title{flex:1;text-align:left;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.gp-actions{display:flex;align-items:center}.gp-menu{padding:4px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;display:flex;flex-wrap:wrap}.gp-note{font-size:12px;color:var(--dsw-alias-label-secondary);padding:8px}.gp-error{padding:8px;overflow-wrap:anywhere;border:1px solid currentColor}.gp-drop{min-height:40px;border-radius:8px}.gp-group{margin-top:12px}.gp-row[draggable=true]{cursor:grab}.gp-sort{position:relative}.gp-sort summary{list-style:none;cursor:pointer;border-radius:7px;padding:4px 8px;font-size:20px;line-height:1}.gp-sort summary::-webkit-details-marker{display:none}.gp-sort summary:hover{background:var(--dsw-alias-bg-layer-2)}.gp-sort summary:focus-visible{outline:2px solid currentColor}.gp-sort-options{position:absolute;right:0;top:100%;z-index:10;min-width:160px;padding:5px;background:var(--dsw-specific-menu,#303136f0);background-color:var(--dsw-specific-menu,#303136f0);backdrop-filter:blur(18px) saturate(1.5);-webkit-backdrop-filter:blur(18px) saturate(1.5);border:1px solid var(--dsw-alias-border-l2);border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,.35)}.gp-sort-options button{display:flex;justify-content:space-between;gap:20px;width:100%;text-align:left;padding:9px}.gp-sort-options span{width:1em}.gp-search-open{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0}.gp-find{position:fixed;inset:0;z-index:50;display:flex;align-items:flex-start;justify-content:center;padding:12vh 16px 16px;background:rgba(0,0,0,.28)}.gp-find-panel{display:flex;flex-direction:column;width:min(680px,100%);max-height:64vh;background:var(--dsw-alias-bg-overlay);border:1px solid var(--dsw-alias-border-l1);border-radius:14px;box-shadow:0 12px 40px rgba(0,0,0,.25);overflow:hidden}.gp-find-input{margin:10px;padding:9px 11px;border:1px solid var(--dsw-alias-border-l1);border-radius:9px;background:var(--dsw-alias-bg-base)}.gp-find-results{overflow:auto;padding:0 6px 6px}.gp-find-row{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"title where" "snippet snippet";gap:2px 10px;width:100%;padding:8px 10px;border-radius:8px;text-align:left}.gp-find-row[data-active=true]{background:var(--dsw-alias-bg-layer-2)}.gp-find-title{grid-area:title;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.gp-find-where{grid-area:where;font-size:12px;color:var(--dsw-alias-label-secondary)}.gp-find-snippet{grid-area:snippet;font-size:12px;color:var(--dsw-alias-label-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.gp-find-group{padding:10px 12px 2px;font-size:11px;font-weight:600;letter-spacing:.02em;color:var(--dsw-alias-label-secondary)}.gp-find-status{padding:6px 12px;font-size:12px;color:var(--dsw-alias-label-secondary)}.gp-find-hint{border-top:1px solid var(--dsw-alias-border-l1);padding:7px 12px;font-size:12px;color:var(--dsw-alias-label-secondary)}`;
+    const css = `.gp{min-height:0;overflow:auto;padding:8px;font:inherit;color:var(--dsw-alias-label-primary);flex:1}.gp button,.gp input,.gp select{font:inherit;color:inherit}.gp button{cursor:pointer;background:transparent;border:0;border-radius:7px;padding:6px}.gp button:hover,.gp-row:hover,.gp-row[data-selected=true]{background:var(--dsw-alias-bg-layer-2)}.gp .gp-title:hover{background:transparent}.gp button:focus-visible,.gp input:focus-visible,.gp select:focus-visible{outline:2px solid currentColor;outline-offset:1px}.gp-header{display:flex;align-items:center;gap:4px;margin:12px 0 5px}.gp-header strong{flex:1;font-size:13px;color:var(--dsw-alias-label-secondary)}.gp-tabs{display:flex;flex:1;gap:2px;min-width:0;overflow:hidden}.gp-tab{flex:none;padding:4px 10px;border-radius:7px;border:1px solid transparent;font-size:12px;white-space:nowrap;color:var(--dsw-alias-label-secondary)}.gp-tab[aria-selected=true]{background:var(--dsw-alias-bg-base);border-color:var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary);font-weight:600}.gp-tab:hover{color:var(--dsw-alias-label-primary)}.gp input,.gp select{box-sizing:border-box;max-width:100%;background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l1);border-radius:6px;padding:5px}.gp-row{display:flex;align-items:center;min-height:36px;border-radius:8px;gap:2px}.gp-title{flex:1;text-align:left;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.gp-actions{display:flex;align-items:center}.gp-menu{padding:4px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;display:flex;flex-wrap:wrap}.gp-note{font-size:12px;color:var(--dsw-alias-label-secondary);padding:8px}.gp-error{padding:8px;overflow-wrap:anywhere;border:1px solid currentColor}.gp-drop{min-height:40px;border-radius:8px}.gp-group{margin-top:12px}.gp-row[draggable=true]{cursor:grab}.gp-sort{position:relative}.gp-sort summary{list-style:none;cursor:pointer;border-radius:7px;padding:4px 8px;font-size:20px;line-height:1}.gp-sort summary::-webkit-details-marker{display:none}.gp-sort summary:hover{background:var(--dsw-alias-bg-layer-2)}.gp-sort summary:focus-visible{outline:2px solid currentColor}.gp-sort-options{position:absolute;right:0;top:100%;z-index:10;min-width:160px;padding:5px;background:var(--dsw-specific-menu,#303136f0);background-color:var(--dsw-specific-menu,#303136f0);backdrop-filter:blur(18px) saturate(1.5);-webkit-backdrop-filter:blur(18px) saturate(1.5);border:1px solid var(--dsw-alias-border-l2);border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,.35)}.gp-sort-options button{display:flex;justify-content:space-between;gap:20px;width:100%;text-align:left;padding:9px}.gp-sort-options span{width:1em}.gp-search-open{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0}.gp-find{position:fixed;inset:0;z-index:50;display:flex;align-items:flex-start;justify-content:center;padding:12vh 16px 16px;background:rgba(0,0,0,.28)}.gp-find-panel{display:flex;flex-direction:column;width:min(680px,100%);max-height:64vh;background:var(--dsw-alias-bg-overlay);border:1px solid var(--dsw-alias-border-l1);border-radius:14px;box-shadow:0 12px 40px rgba(0,0,0,.25);overflow:hidden}.gp-find-head{display:flex;align-items:center;gap:8px;padding:10px}.gp-find-input{flex:1;min-width:0;padding:9px 11px;border:1px solid var(--dsw-alias-border-l1);border-radius:9px;background:var(--dsw-alias-bg-base)}.gp-find-archive{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--dsw-alias-label-secondary);cursor:pointer;white-space:nowrap;user-select:none}.gp-find-archive input{width:auto;margin:0;padding:0;accent-color:currentColor;cursor:pointer}.gp-find-chip{margin-right:6px;padding:0 5px;border:1px solid var(--dsw-alias-border-l1);border-radius:999px;font-size:10px;color:var(--dsw-alias-label-secondary)}.gp-find-results{overflow:auto;padding:0 6px 6px}.gp-find-row{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"title where" "snippet snippet";gap:2px 10px;width:100%;padding:8px 10px;border-radius:8px;text-align:left}.gp-find-row[data-active=true]{background:var(--dsw-alias-bg-layer-2)}.gp-find-title{grid-area:title;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.gp-find-where{grid-area:where;font-size:12px;color:var(--dsw-alias-label-secondary)}.gp-find-snippet{grid-area:snippet;font-size:12px;color:var(--dsw-alias-label-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.gp-find-group{padding:10px 12px 2px;font-size:11px;font-weight:600;letter-spacing:.02em;color:var(--dsw-alias-label-secondary)}.gp-find-status{padding:6px 12px;font-size:12px;color:var(--dsw-alias-label-secondary)}.gp-find-hint{border-top:1px solid var(--dsw-alias-border-l1);padding:7px 12px;font-size:12px;color:var(--dsw-alias-label-secondary)}`;
     function Browser(p) {
       const { t, api } = p,
         list = p.useSessions((s) => s),
@@ -694,13 +704,22 @@ window.__ModuleLoader__.load({
             visible(id) && eligible(id) && (key === "pins" || !pins.has(id)),
         );
       }
-      // Search: local title/Workspace matches plus Host message-content hits.
-      // Archived conversations stay out of results, like the default list.
+      // Search: local title/Workspace matches plus Host conversation hits. The
+      // Host keeps a substring index of every stored conversation (archived
+      // included, CJK included); the built-in session-query FTS cannot do that.
       const SEARCH_DEBOUNCE_MS = 250,
         SEARCH_LIMIT = 20,
-        SEARCH_MAX_CODE_UNITS = 500;
-      // Keep the sent phrase inside the Host's session.search contract: strip
-      // NUL and cap length without splitting a surrogate pair.
+        SEARCH_MAX_CODE_UNITS = 200,
+        SEARCH_ARCHIVE_KEY = "global-pins:search-archived";
+      function readSearchArchive() {
+        try {
+          return window.localStorage.getItem(SEARCH_ARCHIVE_KEY) !== "false";
+        } catch {
+          return true;
+        }
+      }
+      // Keep the sent phrase inside the Host's contract: strip NUL and cap
+      // length without splitting a surrogate pair.
       function sanitizeQuery(value) {
         const withoutNul = value.replaceAll("\0", "");
         if (withoutNul.length <= SEARCH_MAX_CODE_UNITS) return withoutNul;
@@ -717,7 +736,10 @@ window.__ModuleLoader__.load({
         return withoutNul.slice(0, end);
       }
       const searchText = find === null ? "" : sanitizeQuery(find.query).trim();
-      const limit = api.searchLimit?.() > 0 ? api.searchLimit() : SEARCH_LIMIT;
+      const limit = SEARCH_LIMIT;
+      const [searchArchive, setSearchArchive] =
+        React.useState(readSearchArchive);
+      const [searchTick, setSearchTick] = React.useState(0);
       React.useEffect(() => {
         if (searchText === "") {
           setHits(null);
@@ -725,40 +747,44 @@ window.__ModuleLoader__.load({
         }
         const controller = new AbortController();
         let cancelled = false;
-        setHits({
+        setHits((previous) => ({
           query: searchText,
           status: "loading",
-          items: [],
+          items:
+            previous && previous.query === searchText ? previous.items : [],
           hasMore: false,
           error: "",
-        });
+          indexed:
+            previous && previous.query === searchText ? previous.indexed : 0,
+          total: previous && previous.query === searchText ? previous.total : 0,
+        }));
         const timer = setTimeout(() => {
           api
             .searchContent(searchText, controller.signal)
             .then((result) => {
               if (cancelled) return;
+              const indexing =
+                result.state === "building" || result.state === "idle";
               setHits({
                 query: searchText,
-                status: "ready",
-                items: result.items,
-                hasMore: result.hasMore,
-                error: "",
+                status: indexing ? "building" : "ready",
+                items: result.items || [],
+                hasMore: Boolean(result.truncated),
+                error: result.error || "",
+                indexed: result.indexed || 0,
+                total: result.total || 0,
               });
             })
             .catch((reason) => {
               if (cancelled || controller.signal.aborted) return;
-              const message = String(reason?.message || reason);
-              // Deployments can turn the session-query index off (openAt
-              // "never"). That is a configuration, not a failure: keep the
-              // name matches and explain the missing content results.
-              const disabled =
-                /session search is disabled|session-query index/i.test(message);
               setHits({
                 query: searchText,
-                status: disabled ? "disabled" : "error",
+                status: "error",
                 items: [],
                 hasMore: false,
-                error: message,
+                error: String(reason?.message || reason),
+                indexed: 0,
+                total: 0,
               });
             });
         }, SEARCH_DEBOUNCE_MS);
@@ -767,23 +793,38 @@ window.__ModuleLoader__.load({
           clearTimeout(timer);
           controller.abort();
         };
-      }, [searchText, find !== null, api]);
+      }, [searchText, find !== null, api, searchTick]);
+      // The first pass over stored conversations takes seconds; poll so results
+      // fill in without making the user retype.
+      React.useEffect(() => {
+        if (searchText === "" || !hits || hits.status !== "building") return;
+        const timer = setTimeout(() => setSearchTick((tick) => tick + 1), 1200);
+        return () => clearTimeout(timer);
+      }, [hits, searchText]);
       React.useEffect(() => {
         if (find !== null) findInput.current?.focus?.();
       }, [find !== null]);
       function searchRows() {
         if (searchText === "") return { total: 0, rows: [] };
         const q = searchText.toLowerCase();
-        const include = (id) =>
-          valid(id) && !byId[id].blank && !archives.has(id);
-        const snippetOf = new Map();
+        const inScope = (id) => searchArchive || !archives.has(id);
+        const include = (id) => valid(id) && !byId[id].blank && inScope(id);
+        // The Host index also knows conversations this list never loaded, so
+        // keep each hit for its title, path and snippet.
+        const snippetOf = new Map(),
+          extra = new Map();
         const content =
-          hits && hits.query === searchText && hits.status === "ready"
+          hits &&
+          hits.query === searchText &&
+          (hits.status === "ready" || hits.status === "building")
             ? hits.items
             : [];
-        for (const item of content)
+        for (const item of content) {
+          if (!item || typeof item.sessionId !== "string") continue;
           if (!snippetOf.has(item.sessionId))
             snippetOf.set(item.sessionId, item.snippet || "");
+          if (!extra.has(item.sessionId)) extra.set(item.sessionId, item);
+        }
         const ids = [],
           groups = new Map(),
           seen = new Set();
@@ -800,21 +841,32 @@ window.__ModuleLoader__.load({
           ids.push(id);
           groups.set(id, "sessions");
         }
-        for (const id of snippetOf.keys())
-          if (!seen.has(id) && include(id)) {
-            ids.push(id);
-            groups.set(id, "content");
-          }
+        for (const item of extra.values()) {
+          const id = item.sessionId;
+          if (seen.has(id)) continue;
+          if (byId[id]) {
+            if (!include(id)) continue;
+          } else if (!searchArchive && archives.has(id)) continue;
+          seen.add(id);
+          ids.push(id);
+          groups.set(id, "content");
+        }
         return {
           total: ids.length,
           rows: ids.slice(0, limit).map((id) => ({
             id,
             group: groups.get(id) || "sessions",
-            title: title(id),
-            workspace: label(id),
+            title: byId[id] ? title(id) : extra.get(id)?.title || t("untitled"),
+            workspace: byId[id] ? label(id) : shortPath(extra.get(id)?.cwd),
+            archived: archives.has(id),
             snippet: snippetOf.get(id) || "",
           })),
         };
+      }
+      function shortPath(path) {
+        if (typeof path !== "string") return "";
+        const parts = path.split("/").filter(Boolean);
+        return parts.length === 0 ? path : parts[parts.length - 1];
       }
       function openFind() {
         if (lock.current || busy || rename) return;
@@ -1677,17 +1729,23 @@ window.__ModuleLoader__.load({
                 Boolean(hits) &&
                 hits.query === searchText &&
                 hits.status === "ready";
-              const disabled =
+              const building =
                 Boolean(hits) &&
                 hits.query === searchText &&
-                hits.status === "disabled";
+                hits.status === "building";
+              const indexedText =
+                hits && hits.total > 0
+                  ? t("searchIndexing")
+                      .replace("{i}", String(hits.indexed))
+                      .replace("{n}", String(hits.total))
+                  : t("searchIndexingFirst");
               const statusText =
                 pending && rows.length === 0
                   ? t("searching")
                   : failed
                     ? t("searchFailed") + ": " + failed
-                    : disabled
-                      ? t("contentDisabled")
+                    : building
+                      ? indexedText
                       : ready && rows.length === 0
                         ? t("noMatches")
                         : "";
@@ -1700,17 +1758,46 @@ window.__ModuleLoader__.load({
                   "aria-label": t("searchOpen"),
                   onKeyDown: findKeys,
                 },
-                h("input", {
-                  ref: findInput,
-                  className: "gp-find-input",
-                  type: "search",
-                  value: find.query,
-                  placeholder: t("searchPlaceholder"),
-                  "aria-label": t("searchPlaceholder"),
-                  "aria-controls": "gp-find-results",
-                  onChange: (e) =>
-                    setFind({ ...find, query: e.target.value, active: 0 }),
-                }),
+                h(
+                  "div",
+                  { className: "gp-find-head" },
+                  h("input", {
+                    ref: findInput,
+                    className: "gp-find-input",
+                    type: "search",
+                    value: find.query,
+                    placeholder: t("searchPlaceholder"),
+                    "aria-label": t("searchPlaceholder"),
+                    "aria-controls": "gp-find-results",
+                    onChange: (e) =>
+                      setFind({ ...find, query: e.target.value, active: 0 }),
+                  }),
+                  h(
+                    "label",
+                    {
+                      className: "gp-find-archive",
+                      title: t("searchArchivedHint"),
+                    },
+                    h("input", {
+                      type: "checkbox",
+                      checked: searchArchive,
+                      onChange: (e) => {
+                        const next = e.target.checked;
+                        setSearchArchive(next);
+                        try {
+                          window.localStorage.setItem(
+                            SEARCH_ARCHIVE_KEY,
+                            next ? "true" : "false",
+                          );
+                        } catch {
+                          // Private mode or a blocked origin: keep the in-memory
+                          // choice for this session instead of failing the toggle.
+                        }
+                      },
+                    }),
+                    h("span", null, t("searchArchived")),
+                  ),
+                ),
                 h(
                   "div",
                   {
@@ -1750,6 +1837,13 @@ window.__ModuleLoader__.load({
                         h(
                           "span",
                           { className: "gp-find-where" },
+                          row.archived
+                            ? h(
+                                "span",
+                                { className: "gp-find-chip" },
+                                t("chipArchived"),
+                              )
+                            : null,
                           row.workspace,
                         ),
                         row.snippet
@@ -1769,7 +1863,7 @@ window.__ModuleLoader__.load({
                       {
                         className: "gp-find-status",
                         role: "status",
-                        title: disabled ? hits.error : undefined,
+                        title: failed ? hits.error : undefined,
                       },
                       statusText,
                     )
@@ -2282,14 +2376,19 @@ window.__ModuleLoader__.load({
               inject: () => ({
                 api: {
                   open: (id) => ctx.uiWorkspace.openSession(id),
-                  searchLimit: () => ctx.sessions.searchResultLimit,
                   searchContent: async (query, signal) => {
-                    const r = await ctx.sessions.search(query, signal);
-                    if (!r.ok) throw new Error(r.error.message);
-                    return {
-                      items: r.value.items,
-                      hasMore: r.value.hasMore,
-                    };
+                    const url = `${SEARCH_ENDPOINT}?q=${encodeURIComponent(query)}`;
+                    const response = await fetch(url, {
+                      signal,
+                      headers: { accept: "application/json" },
+                    });
+                    const payload = await response.json().catch(() => null);
+                    if (!response.ok || !payload || payload.ok !== true)
+                      throw new Error(
+                        payload?.error ||
+                          `search request failed (${response.status})`,
+                      );
+                    return payload;
                   },
                   start: (id) => ctx.uiWorkspace.startSession(id),
                   pin: (id) => ctx.workspaces.pinSession(id),

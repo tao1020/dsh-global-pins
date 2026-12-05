@@ -1,6 +1,60 @@
 // Mutations use the same Host business operations as the sidebar; no workspace
 // membership or permission data is written by this plugin.
-export const inject = ["tools", "workspaceController", "sessionController"];
+import { SessionSearchIndex } from "./search.js";
+
+export const inject = [
+  "tools",
+  "workspaceController",
+  "sessionController",
+  "sessionPersistence",
+  "webServer",
+];
+
+export const SEARCH_ENDPOINT = "/api/local-global-pins/search";
+
+/** How often the conversation index looks for new or changed sessions. */
+const REFRESH_INTERVAL_MS = 20_000;
+/** Delay the first pass so start-up work is not slowed by a full read. */
+const FIRST_PASS_DELAY_MS = 2_000;
+
+function isLoopback(address) {
+  if (typeof address !== "string") return false;
+  return (
+    address === "::1" ||
+    address === "::ffff:127.0.0.1" ||
+    address.startsWith("127.") ||
+    address.startsWith("::ffff:127.")
+  );
+}
+
+/**
+ * Same-origin, loopback-only guard for the read endpoint. The route serves
+ * conversation text, so it must not answer requests from another origin or
+ * from a network interface.
+ */
+function trustedLocalRequest(request) {
+  if (!isLoopback(request.socket?.remoteAddress)) return false;
+  const site = request.headers["sec-fetch-site"];
+  if (typeof site === "string" && site !== "same-origin" && site !== "none")
+    return false;
+  const host = request.headers.host;
+  if (typeof host !== "string" || host === "") return false;
+  const origin = request.headers.origin;
+  if (typeof origin !== "string" || origin === "") return true;
+  try {
+    return new URL(origin).host === host;
+  } catch {
+    return false;
+  }
+}
+
+function sendJson(response, statusCode, value) {
+  response.writeHead(statusCode, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+  });
+  response.end(JSON.stringify(value));
+}
 
 const fields = {
   pin: ["sessionId"],
@@ -125,6 +179,83 @@ export function apply(ctx) {
             break;
         }
         return { action: args.action, result };
+      },
+    }),
+  );
+
+  // Conversation index: keeps a copy of every stored session's user/assistant
+  // text so the search field can substring-match CJK phrases and archived
+  // sessions, which the built-in session-query index cannot.
+  const index = new SessionSearchIndex(ctx.sessionPersistence);
+  ctx.effect(() => {
+    const controller = new AbortController();
+    const first = setTimeout(
+      () => void index.refresh(controller.signal),
+      FIRST_PASS_DELAY_MS,
+    );
+    const timer = setInterval(
+      () => void index.refresh(controller.signal),
+      REFRESH_INTERVAL_MS,
+    );
+    first.unref?.();
+    timer.unref?.();
+    return () => {
+      controller.abort();
+      clearTimeout(first);
+      clearInterval(timer);
+    };
+  });
+
+  ctx.effect(() =>
+    ctx.webServer.register({
+      kind: "exact",
+      path: SEARCH_ENDPOINT,
+      handler: (request, response) => {
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          response.writeHead(405, { allow: "GET, HEAD" });
+          response.end();
+          return;
+        }
+        if (!trustedLocalRequest(request)) {
+          sendJson(response, 403, {
+            ok: false,
+            error: "search endpoint accepts loopback same-origin requests only",
+          });
+          return;
+        }
+        let url;
+        try {
+          url = new URL(request.url ?? "/", "http://localhost");
+        } catch {
+          sendJson(response, 400, {
+            ok: false,
+            error: "malformed request url",
+          });
+          return;
+        }
+        const query = url.searchParams.get("q") ?? "";
+        const limit = Number(url.searchParams.get("limit") ?? "20");
+        const state = index.state;
+        const found = index.search(query, limit);
+        if (request.method === "HEAD") {
+          response.writeHead(200, {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
+          });
+          response.end();
+          return;
+        }
+        sendJson(response, 200, {
+          ok: true,
+          state: state.phase,
+          indexed: state.indexed,
+          total: state.total,
+          chars: state.chars,
+          error: state.error,
+          items: found.items,
+          hits: found.total,
+          truncated: found.truncated,
+        });
       },
     }),
   );
