@@ -6,8 +6,9 @@
  * practical consequences: CJK text is never split into searchable tokens (so a
  * Chinese phrase finds nothing), and results stop at whatever the deployment
  * index knows about. This module keeps its own copy of every stored
- * conversation's user/assistant text so the picker can substring-match any
- * language, including in archived sessions.
+ * conversation — display title, user and assistant text, and the tool calls it
+ * made — so the picker can substring-match any language, including in archived
+ * sessions.
  *
  * The index is built from `ctx.sessionPersistence`: session headers carry no
  * title or timestamp, so titles come from `session/title` events and recency
@@ -21,6 +22,12 @@ const MAX_QUERY_TERMS = 5;
 const MAX_QUERY_CODE_UNITS = 200;
 /** Counting stops after this many occurrences of one term per session. */
 const HITS_PER_TERM = 50;
+/**
+ * Characters of one tool call's arguments kept for matching (the command, the
+ * path, the query). Tool *results* are deliberately not indexed: they are the
+ * bulk of a stored log and would multiply the in-memory index several times.
+ */
+const MAX_TOOL_ARGUMENTS = 400;
 const SNIPPET_BEFORE = 60;
 const SNIPPET_AFTER = 90;
 const FALLBACK_TITLE_UNITS = 40;
@@ -63,6 +70,24 @@ function isAuthoredUserMessage(event) {
 }
 
 /**
+ * The searched form of one tool call: its name plus the start of its
+ * arguments, which is where the command, path or query lives.
+ *
+ * @param {unknown} data
+ * @returns {string}
+ */
+function toolCallText(data) {
+  if (!data || typeof data !== "object") return "";
+  const call = /** @type {{ name?: unknown, arguments?: unknown }} */ (data);
+  const name = typeof call.name === "string" ? call.name : "";
+  const args = typeof call.arguments === "string" ? call.arguments : "";
+  const body =
+    args.length > MAX_TOOL_ARGUMENTS ? args.slice(0, MAX_TOOL_ARGUMENTS) : args;
+  const line = `${name} ${body}`.trim();
+  return line === "" ? "" : `${line}\n`;
+}
+
+/**
  * Extract searchable text, the newest display title and the last activity time
  * from a batch of session events.
  *
@@ -97,6 +122,8 @@ export function collectSessionSearchText(events) {
         event.data ?? {}
       ).message;
       text += textBlocks(message?.content);
+    } else if (event.type === "tool/call") {
+      text += toolCallText(/** @type {any} */ (event).data);
     }
   }
   return { title, text, updatedAt };
@@ -336,12 +363,16 @@ export class SessionSearchIndex {
     /** @type {SessionSearchHit[]} */
     const hits = [];
     for (const entry of this.#sessions.values()) {
+      // A session is often remembered by its name, which the body may never
+      // repeat, so the display title matches as well as the text.
+      const titleLower = entry.title.toLowerCase();
       let first = -1;
       let count = 0;
       let matched = true;
       for (const term of terms) {
         const at = entry.lower.indexOf(term);
         if (at < 0) {
+          if (titleLower.includes(term)) continue;
           matched = false;
           break;
         }

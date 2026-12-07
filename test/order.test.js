@@ -99,15 +99,6 @@ test("inputs never mutated", () => {
   reconcile(ids, ["a"]);
   assert.deepEqual(ids, ["b", "a"]);
 });
-test("find matches ignore case and never overlap", () => {
-  const { findMatches, stepMatch } = plugin.test;
-  assert.deepEqual([...findMatches("Hello hello HELLO", "hello")], [0, 6, 12]);
-  assert.deepEqual([...findMatches("aaaa", "aa")], [0, 2]);
-  assert.deepEqual([...findMatches("abc", "")], []);
-  assert.equal(stepMatch(0, 3, -1), 2);
-  assert.equal(stepMatch(2, 3, 1), 0);
-  assert.equal(stepMatch(5, 0, 1), 0);
-});
 test("invalid preferences sanitized", () => {
   assert.equal(clean(null).mode, "recent");
   assert.equal(clean(null).tab, "pins");

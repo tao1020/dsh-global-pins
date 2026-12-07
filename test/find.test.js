@@ -3,16 +3,17 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 
-// The find seat lives in the conversation header, outside the sidebar tree the
-// other browser test exercises, so it gets its own tiny harness: same module
-// bundle, minimal React, and only the DOM globals the header touches at rest.
+// The conversation header no longer owns a search of its own. It renders one
+// button that asks the sidebar palette to open, so the plugin has exactly one
+// search surface: the Host-backed global index. This harness mounts only that
+// header component, so it needs nothing beyond a dispatchEvent to observe.
 function setup() {
-  let plugin, header, headerApi, messages;
+  let plugin, header, messages;
   const hooks = [],
-    effects = [];
+    effects = [],
+    dispatched = [];
   let cursor = 0,
-    dirty = false,
-    onKey = null;
+    dirty = false;
   const React = {
     Fragment: "fragment",
     createElement(type, props, ...children) {
@@ -57,12 +58,15 @@ function setup() {
             plugin = entry.factory(() => React);
           },
         },
-        addEventListener: (event, fn) => {
-          if (event === "keydown") onKey = fn;
+        dispatchEvent: (event) => {
+          dispatched.push(event.type);
+          return true;
         },
-        removeEventListener() {
-          onKey = null;
-        },
+      },
+      Event: class {
+        constructor(type) {
+          this.type = type;
+        }
       },
       localStorage: { getItem: () => null, setItem() {} },
       setTimeout,
@@ -81,10 +85,8 @@ function setup() {
     slots: {
       inject: (_name, fn) => fn(),
       register: (options, fn) => {
-        if (options.name === "conversation.session.header.utilities") {
+        if (options.name === "conversation.session.header.utilities")
           header = fn;
-          headerApi = options.inject();
-        }
         return () => {};
       },
     },
@@ -93,7 +95,6 @@ function setup() {
   const props = {
     sessionId: "s1",
     t: (key) => messages.en[key] ?? key,
-    api: headerApi.api,
   };
   let tree;
   function render() {
@@ -111,7 +112,6 @@ function setup() {
     !node || typeof node !== "object"
       ? []
       : [node, ...node.children.flatMap((child) => nodes(child))];
-  const maybe = (pred) => nodes().find(pred);
   const find = (pred) => {
     const node = nodes().find(pred);
     assert.ok(node, "expected node");
@@ -119,15 +119,11 @@ function setup() {
   };
   render();
   return {
-    render,
     find,
-    maybe,
-    listening: () => Boolean(onKey),
-    press(init) {
-      onKey({ preventDefault() {}, stopPropagation() {}, ...init });
-      render();
-    },
+    nodes,
     messages: messages.en,
+    test: plugin.test,
+    dispatched: () => [...dispatched],
     clickOpen() {
       find((n) => n.props.className === "gp-find-open").props.onClick();
       render();
@@ -135,53 +131,37 @@ function setup() {
   };
 }
 
-test("find button mounts in the conversation header", () => {
+test("the header carries one search button and no local find bar", () => {
   const f = setup();
-  const button = f.find((n) => n.props.className === "gp-find-open");
-  assert.equal(button.props["aria-label"], f.messages.findOpen);
-  assert.equal(button.props["aria-expanded"], false);
+  const buttons = f.nodes().filter((n) => n.props.className === "gp-find-open");
+  assert.equal(buttons.length, 1);
+  assert.equal(buttons[0].props["aria-label"], f.messages.searchOpen);
+  assert.equal(buttons[0].props.title, f.messages.searchOpen);
+  assert.equal(
+    f.nodes().some((n) => n.props.role === "dialog"),
+    false,
+    "no panel of its own",
+  );
 });
 
-test("find button opens a panel, then Escape closes it", () => {
+test("clicking the header button asks the sidebar palette to open", () => {
   const f = setup();
   f.clickOpen();
-  const button = f.find((n) => n.props.className === "gp-find-open");
-  assert.equal(button.props["aria-expanded"], true);
-  const panel = f.find((n) => n.props.className === "gp-findbar");
-  assert.equal(panel.props.role, "dialog");
-  const field = panel.children.find((c) => c?.type === "input");
-  assert.equal(field.props.placeholder, f.messages.findPlaceholder);
-  assert.equal(
-    panel.children.find((c) => c?.props?.className === "gp-find-count")
-      .children[0],
-    f.messages.findNone,
-  );
-  const [prev, next] = panel.children.filter(
-    (c) =>
-      c?.props?.["aria-label"] === f.messages.findPrev ||
-      c?.props?.["aria-label"] === f.messages.findNext,
-  );
-  assert.equal(prev.props.disabled, true);
-  assert.equal(next.props.disabled, true);
-  assert.ok(f.listening(), "escape handler must be bound");
-  f.press({ key: "Escape" });
-  assert.equal(
-    f.find((n) => n.props.className === "gp-find-open").props["aria-expanded"],
-    false,
-  );
-  assert.equal(
-    f.maybe((n) => n.props.className === "gp-findbar"),
-    undefined,
-  );
+  assert.deepEqual(f.dispatched(), ["global-pins:search-open"]);
 });
 
-test("Cmd+F opens the find panel instead of the browser find bar", () => {
+test("the transcript search helpers are gone from the test surface", () => {
   const f = setup();
-  let prevented = 0;
-  f.press({ key: "f", metaKey: true, preventDefault: () => prevented++ });
-  assert.equal(prevented, 1, "the chord must not fall through");
-  assert.equal(
-    f.find((n) => n.props.className === "gp-find-open").props["aria-expanded"],
-    true,
-  );
+  assert.equal(f.test.findMatches, undefined);
+  assert.equal(f.test.stepMatch, undefined);
+  for (const key of [
+    "findPlaceholder",
+    "findMore",
+    "findLoading",
+    "findMoreNone",
+    "findFailed",
+    "findHint",
+    "findOpen",
+  ])
+    assert.equal(f.messages[key], undefined, `${key} must be unused`);
 });

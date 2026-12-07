@@ -22,7 +22,8 @@ function setup({
   const hooks = [],
     effects = [],
     listeners = new Map(),
-    storage = new Map();
+    storage = new Map(),
+    dispatched = [];
   storage.set(
     KEY,
     JSON.stringify({ mode: "manual", orders: { pins: pinned, w: order } }),
@@ -104,6 +105,11 @@ function setup({
       },
       addEventListener: (event, fn) => listeners.set(event, fn),
       removeEventListener: (event) => listeners.delete(event),
+      dispatchEvent: (event) => {
+        dispatched.push(event.type);
+        listeners.get(event.type)?.();
+        return true;
+      },
       localStorage: {
         getItem: (key) => storage.get(key) ?? null,
         setItem: (key, value) => storage.set(key, value),
@@ -114,6 +120,11 @@ function setup({
       setItem: (key, value) => storage.set(key, value),
     },
     fetch: fetchStub,
+    Event: class {
+      constructor(type) {
+        this.type = type;
+      }
+    },
     URL,
     AbortController,
     setTimeout,
@@ -126,7 +137,7 @@ function setup({
     fs.readFileSync(new URL("../client.js", import.meta.url), "utf8"),
     sandbox,
   );
-  let messages, injected, header, headerApi;
+  let messages, injected, header;
   const renameCalls = [],
     openCalls = [];
   const services = {
@@ -181,7 +192,6 @@ function setup({
                 "conversation.session.header.utilities",
               );
               header = fn;
-              headerApi = options.inject();
             }
             return () => {};
           },
@@ -304,6 +314,7 @@ function setup({
     openCalls,
     searchCalls,
     api: injected.api,
+    test: plugin.test,
     dragBefore,
     finishPin,
     saved: () => JSON.parse(storage.get(KEY)),
@@ -316,6 +327,25 @@ function setup({
       listeners.get("storage")({ key: KEY, newValue: JSON.stringify(value) });
       render();
     },
+    key(init) {
+      listeners.get("keydown")({
+        metaKey: false,
+        ctrlKey: false,
+        altKey: false,
+        shiftKey: false,
+        preventDefault() {},
+        stopPropagation() {},
+        ...init,
+      });
+      render();
+    },
+    openFromWindow() {
+      sandbox.window.dispatchEvent(
+        new sandbox.Event("global-pins:search-open"),
+      );
+      render();
+    },
+    dispatched: () => [...dispatched],
     dispose() {
       for (const hook of hooks) hook?.cleanup?.();
     },
@@ -1536,7 +1566,7 @@ test("search dedupes content hits and announces a truncated list", async () => {
     await wait(SEARCH_WAIT);
     await settle(f);
     const rows = findRows(f);
-    assert.equal(rows.length, 20);
+    assert.equal(rows.length, 21);
     assert.equal(rows.filter((n) => n.props.key === "s0").length, 1);
     assert.equal(
       f
@@ -1837,10 +1867,13 @@ test("conversations from the last three days live behind the Recent tab", () => 
   const f = setup({ ids: ["a", "b", "c", "d"], pinned: [] });
   try {
     const now = Date.now();
+    // Boundaries come from the window itself, so the case means the same thing
+    // on every weekday instead of only when "4 days ago" misses the window.
+    const start = f.test.recentWindowStart(now).getTime();
     f.list.byId.a.updatedAt = now - 1000;
     f.list.byId.b.updatedAt = now;
-    f.list.byId.c.updatedAt = now - 4 * 86400000;
-    f.list.byId.d.updatedAt = now - 2 * 86400000;
+    f.list.byId.c.updatedAt = start - 1000;
+    f.list.byId.d.updatedAt = start + 1000;
     f.render();
     const rows = (node) =>
       f
@@ -1876,7 +1909,7 @@ test("conversations from the last three days live behind the Recent tab", () => 
 test("sessions older than the recent window return to their own workspace", () => {
   const f = setup({ ids: ["a", "b"], pinned: [] });
   try {
-    const before = Date.now() - 4 * 86400000;
+    const before = f.test.recentWindowStart(Date.now()) - 1000;
     f.list.byId.a.updatedAt = before;
     f.list.byId.b.updatedAt = before;
     f.render();
@@ -2076,6 +2109,63 @@ test("the refusal message alone still names the work to stop", async () => {
     const dialog = f.find((node) => node.props.role === "alertdialog");
     assert.match(text(dialog), /activityTurn/);
     assert.match(text(dialog), /activityJob/);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("Cmd/Ctrl+F opens the one global search palette", () => {
+  const f = setup({ ids: ["a", "b"], pinned: [] });
+  try {
+    f.key({ key: "f", metaKey: true });
+    const field = f.find((node) => node.props.className === "gp-find-input");
+    assert.equal(field.type, "input");
+    // The palette is the Host-backed global one, not a transcript scan.
+    assert.ok(
+      f.nodes().some((node) => node.props.className === "gp-find-archive"),
+      "the archived-scope switch belongs to the global palette",
+    );
+  } finally {
+    f.dispose();
+  }
+});
+
+test("only the Cmd/Ctrl+F chord opens the palette", () => {
+  const f = setup({ ids: ["a"], pinned: [] });
+  try {
+    f.key({ key: "f", shiftKey: true });
+    f.key({ key: "f" });
+    f.key({ key: "k", metaKey: true });
+    assert.equal(
+      f.nodes().some((node) => node.props.className === "gp-find-input"),
+      false,
+    );
+    f.key({ key: "f", metaKey: true });
+    assert.ok(
+      f.nodes().some((node) => node.props.className === "gp-find-input"),
+    );
+  } finally {
+    f.dispose();
+  }
+});
+
+test("the header button and Cmd/Ctrl+F reach the same palette", () => {
+  const f = setup({ ids: ["a"], pinned: [] });
+  try {
+    f.openFromWindow();
+    assert.deepEqual(f.dispatched(), ["global-pins:search-open"]);
+    const first = f.find((node) => node.props.className === "gp-find-input");
+    assert.ok(first);
+    // Re-opening while it is already open keeps the same field instead of
+    // rebuilding the overlay and losing the typed query.
+    const field = f.find((node) => node.props.className === "gp-find-input");
+    field.props.onChange({ target: { value: "hello" } });
+    f.render();
+    f.key({ key: "f", metaKey: true });
+    assert.equal(
+      f.find((node) => node.props.className === "gp-find-input").props.value,
+      "hello",
+    );
   } finally {
     f.dispose();
   }

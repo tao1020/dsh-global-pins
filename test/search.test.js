@@ -224,3 +224,75 @@ test("returns newest conversations first and honours the limit", async () => {
     ["s4", "s3"],
   );
 });
+
+function toolCall(name, args, time = 25) {
+  return { type: "tool/call", time, data: { name, arguments: args } };
+}
+
+test("indexes the tool calls a session made", () => {
+  const result = collectSessionSearchText([
+    user("please rebuild the ui"),
+    toolCall("Bash", '{"command":"pnpm run dev:web"}'),
+    {
+      type: "tool/result",
+      time: 26,
+      data: {
+        message: { content: [{ type: "text", text: "web dev server ready" }] },
+      },
+    },
+  ]);
+  assert.match(result.text, /Bash/);
+  assert.match(result.text, /pnpm run dev:web/);
+  assert.doesNotMatch(result.text, /web dev server ready/, "results stay out");
+});
+
+test("keeps only the head of a tool call's arguments", () => {
+  const tail = "unique-tail-token";
+  const text = collectSessionSearchText([
+    toolCall("Bash", JSON.stringify({ command: "x".repeat(5000) + tail })),
+  ]).text;
+  assert.ok(text.length < 500);
+  assert.equal(text.includes("unique-tail-token"), false);
+});
+
+test("a session matches on its title even when the body never repeats it", async () => {
+  const sessions = new Map([
+    [
+      "s1",
+      {
+        id: "s1",
+        cwd: "/w",
+        events: [titled("Deploy Notes"), user("闲聊内容")],
+      },
+    ],
+  ]);
+  const index = new SessionSearchIndex(fakePersistence(sessions));
+  await index.refresh();
+  const byTitle = index.search("deploy");
+  assert.equal(byTitle.total, 1);
+  assert.equal(byTitle.items[0].sessionId, "s1");
+  assert.equal(byTitle.items[0].snippet, "", "nothing in the body to quote");
+  assert.equal(index.search("Deploy 闲聊").total, 1, "terms may split");
+  assert.equal(index.search("deploy 不存在").total, 0);
+});
+
+test("tool call arguments count as hits with their own snippet", async () => {
+  const sessions = new Map([
+    [
+      "s1",
+      {
+        id: "s1",
+        cwd: "/w",
+        events: [
+          user("run it"),
+          toolCall("Bash", '{"command":"git push origin main"}'),
+        ],
+      },
+    ],
+  ]);
+  const index = new SessionSearchIndex(fakePersistence(sessions));
+  await index.refresh();
+  const result = index.search("git push");
+  assert.equal(result.total, 1);
+  assert.match(result.items[0].snippet, /git push origin main/);
+});

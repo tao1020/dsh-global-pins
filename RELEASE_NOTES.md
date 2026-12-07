@@ -1,3 +1,21 @@
+# v1.3.0
+
+- There is one search now. Cmd/Ctrl+F (or the magnifier in the conversation header) opens the sidebar
+  search palette and focuses its query field, instead of a second, transcript-only find bar. The old bar,
+  its match stepping, its highlight colours and its "load earlier messages" button are gone, so a search
+  never pages older history in behind your back.
+- The palette finds conversations by their display title as well as by message content, and it indexes
+  the tool calls a session made (tool name plus the first 400 characters of the arguments). Tool results
+  are left out on purpose: they are the bulk of a log, and holding them would multiply the memory the
+  local index keeps.
+- One answer now carries up to 50 conversations instead of 20, and pressing Cmd/Ctrl+F while the palette
+  is open refocuses the field instead of throwing the query away.
+
+All 103 automated tests pass on Node 22, prettier and syntax checks pass. The new checks drive the chord
+and the header trigger through the VM harness, and cover tool-call indexing, title-only matches and
+argument clipping; two older recent-window tests were made weekday-independent after failing only on
+Mondays. The real layout, focus order and desktop key handling still need a visual check.
+
 # v1.2.0
 
 - The search overlay is now a bottom-tabbed palette instead of one merged list: the query field sits on

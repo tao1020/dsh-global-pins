@@ -7,6 +7,9 @@ window.__ModuleLoader__.load({
     // Host route that serves the plugin's own conversation index. It answers
     // loopback same-origin requests only; see index.js.
     const SEARCH_ENDPOINT = "/api/local-global-pins/search";
+    // The conversation header sits in a different slot tree than the sidebar
+    // palette, so this window event is how its button opens that palette.
+    const SEARCH_OPEN_EVENT = "global-pins:search-open";
     // How many working days the Recent tab keeps, counting today when today is
     // a working day.
     const RECENT_WORKDAYS = 3;
@@ -263,17 +266,6 @@ window.__ModuleLoader__.load({
       searchArchivedHint: "Also search archived conversations",
       chipArchived: "Archived",
       searchHint: "↑↓ to select · Enter to open · Esc to close",
-      findOpen: "Find in this conversation",
-      findPlaceholder: "Find in conversation history",
-      findNone: "No matches",
-      findPrev: "Previous match",
-      findNext: "Next match",
-      findClose: "Close find",
-      findMore: "Load older messages",
-      findLoading: "Loading older messages…",
-      findMoreNone: "No older history is left to load.",
-      findFailed: "Could not load older messages",
-      findHint: "Enter next · Shift+Enter previous · Esc close",
       locate: "Jump to current session",
       new: "New session",
       add: "Add workspace",
@@ -342,17 +334,6 @@ window.__ModuleLoader__.load({
       searchArchivedHint: "同时搜索已归档的会话",
       chipArchived: "归档",
       searchHint: "↑↓ 选择 · Enter 打开 · Esc 关闭",
-      findOpen: "在会话中查找",
-      findPlaceholder: "在会话历史中查找",
-      findNone: "没有匹配",
-      findPrev: "上一处",
-      findNext: "下一处",
-      findClose: "关闭查找",
-      findMore: "加载更早的消息",
-      findLoading: "正在加载更早的消息…",
-      findMoreNone: "没有更早的历史可以加载了。",
-      findFailed: "加载更早的消息失败",
-      findHint: "Enter 下一处 · Shift+Enter 上一处 · Esc 关闭",
       locate: "定位当前会话",
       new: "新会话",
       add: "添加工作区",
@@ -722,7 +703,10 @@ window.__ModuleLoader__.load({
       // Host keeps a substring index of every stored conversation (archived
       // included, CJK included); the built-in session-query FTS cannot do that.
       const SEARCH_DEBOUNCE_MS = 250,
-        SEARCH_LIMIT = 20,
+        // One answer carries at most 50 conversations (the Host's cap), so a
+        // broad query shows every session that still fits instead of stopping
+        // at a short page.
+        SEARCH_LIMIT = 50,
         SEARCH_MAX_CODE_UNITS = 200,
         SEARCH_ARCHIVE_KEY = "global-pins:search-archived";
       // Bottom tabs of the search overlay: one per result category, in the
@@ -970,6 +954,11 @@ window.__ModuleLoader__.load({
         return parts.length === 0 ? path : parts[parts.length - 1];
       }
       function openFind() {
+        if (find !== null) {
+          findInput.current?.focus?.();
+          findInput.current?.select?.();
+          return;
+        }
         if (lock.current || busy || rename) return;
         setMenu(null);
         setFindTab("all");
@@ -999,6 +988,29 @@ window.__ModuleLoader__.load({
         if (archives.has(active)) setShowArchived(true);
         setReveal({ id: active });
       }
+      // Cmd/Ctrl+F belongs to the global search from any conversation. The
+      // listener runs in the capture phase so the browser's own find never
+      // opens on top of the palette.
+      const openFindRef = React.useRef(openFind);
+      openFindRef.current = openFind;
+      React.useEffect(() => {
+        function onKey(e) {
+          if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
+          if (String(e.key).toLowerCase() !== "f") return;
+          e.preventDefault();
+          e.stopPropagation();
+          openFindRef.current();
+        }
+        function onOpen() {
+          openFindRef.current();
+        }
+        window.addEventListener("keydown", onKey, true);
+        window.addEventListener(SEARCH_OPEN_EVENT, onOpen);
+        return () => {
+          window.removeEventListener("keydown", onKey, true);
+          window.removeEventListener(SEARCH_OPEN_EVENT, onOpen);
+        };
+      }, []);
       function findKeys(e) {
         const { shown: rows } = searchView(),
           active = find === null ? 0 : find.active;
@@ -2117,361 +2129,28 @@ window.__ModuleLoader__.load({
           ),
       );
     }
-    // ---- Find inside one conversation -------------------------------------
-    // Searches the rendered transcript the way the browser's own find bar
-    // would, marks every hit, and scrolls between them. Matches are painted
-    // with the CSS Custom Highlight API, because rewriting React-owned text
-    // with <mark> would be wiped by the next render.
-    const MATCH_LIMIT = 300,
-      HL_ALL = "gp-find",
-      HL_CURRENT = "gp-find-current",
-      FIND_CSS = `.gp-find-open{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer}.gp-find-open:hover{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}.gp-findbar{position:fixed;z-index:70;width:min(330px,calc(100vw - 16px));display:flex;flex-wrap:wrap;align-items:center;gap:4px;padding:8px;background:var(--dsw-alias-bg-overlay);border:1px solid var(--dsw-alias-border-l1);border-radius:10px;box-shadow:0 10px 30px rgba(0,0,0,.22)}.gp-findbar input{flex:1;min-width:0;padding:5px 8px;border-radius:6px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px}.gp-find-count{font-size:12px;color:var(--dsw-alias-label-secondary);min-width:42px;text-align:center}.gp-findbar button{border:0;background:transparent;color:var(--dsw-alias-label-secondary);border-radius:6px;padding:3px 7px;cursor:pointer;font:inherit;font-size:12px}.gp-findbar button:hover:enabled{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}.gp-findbar button:disabled{opacity:.4;cursor:default}.gp-find-note,.gp-find-hint{flex-basis:100%;font-size:11px;color:var(--dsw-alias-label-secondary)}::highlight(gp-find){background-color:rgba(250,204,21,.38);color:inherit}::highlight(gp-find-current){background-color:rgba(249,115,22,.78);color:#111}`;
+    // ---- Search entry point ------------------------------------------------
+    // There is exactly one search surface: the sidebar palette, backed by the
+    // Host's global index over every stored conversation (titles, message text
+    // and tool calls). The conversation header only keeps a button that asks
+    // the sidebar to open that palette, so no transcript-only search exists
+    // that could disagree with the global one.
+    const TRIGGER_CSS = `.gp-find-open{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer}.gp-find-open:hover{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}`;
 
-    // Case-insensitive, non-overlapping hits in display order.
-    function findMatches(text, query) {
-      const haystack = text.toLowerCase(),
-        needle = query.toLowerCase(),
-        out = [];
-      if (!needle) return out;
-      let at = haystack.indexOf(needle);
-      while (at !== -1) {
-        out.push(at);
-        at = haystack.indexOf(needle, at + needle.length);
-      }
-      return out;
-    }
-
-    // Cycle a match index so Up/Down wrap around the list.
-    function stepMatch(index, total, delta) {
-      if (!total) return 0;
-      return (((index + delta) % total) + total) % total;
-    }
-
-    function highlightRegistry() {
-      return typeof Highlight === "function" &&
-        typeof CSS !== "undefined" &&
-        CSS.highlights
-        ? CSS.highlights
-        : null;
-    }
-
-    function clearHighlights() {
-      const registry = highlightRegistry();
-      if (!registry) return;
-      try {
-        registry.delete(HL_ALL);
-        registry.delete(HL_CURRENT);
-      } catch {
-        // The registry is best-effort decoration; losing it never blocks find.
-      }
-    }
-
-    function paintHighlights(ranges, index) {
-      const registry = highlightRegistry();
-      if (!registry) return;
-      try {
-        registry.set(HL_ALL, new Highlight(...ranges));
-        registry.set(
-          HL_CURRENT,
-          ranges[index] ? new Highlight(ranges[index]) : new Highlight(),
-        );
-      } catch {
-        clearHighlights();
-      }
-    }
-
-    // Chat rows carry data-chat-node-key, and the transcript is the
-    // conversation.chat.flow slot. Both are internal attributes: read them
-    // defensively and degrade to "no matches" when a future version renames
-    // them.
-    function transcriptRoot() {
-      const flow = document.querySelector(
-        '[data-slot="conversation.chat.flow"]',
-      );
-      if (flow) return flow;
-      const node = document.querySelector("[data-chat-node-key]");
-      return node ? node.parentElement : null;
-    }
-
-    function transcriptLength() {
-      const root = transcriptRoot();
-      return root ? root.textContent.length : 0;
-    }
-
-    function collectMatches(query, limit) {
-      const root = transcriptRoot();
-      if (!root || !query) return [];
-      const ranges = [];
-      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-        acceptNode(text) {
-          const parent = text.parentElement;
-          if (!parent) return NodeFilter.FILTER_REJECT;
-          const tag = parent.tagName;
-          if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT")
-            return NodeFilter.FILTER_REJECT;
-          if (!text.data.trim()) return NodeFilter.FILTER_REJECT;
-          if (parent.closest("[data-gp-find-ui]"))
-            return NodeFilter.FILTER_REJECT;
-          return NodeFilter.FILTER_ACCEPT;
-        },
-      });
-      for (
-        let node = walker.nextNode();
-        node && ranges.length < limit;
-        node = walker.nextNode()
-      ) {
-        for (const at of findMatches(node.data, query)) {
-          const range = document.createRange();
-          range.setStart(node, at);
-          range.setEnd(node, at + query.length);
-          ranges.push(range);
-          if (ranges.length >= limit) return ranges;
-        }
-      }
-      return ranges;
-    }
-
-    function nextPaint() {
-      return new Promise((resolve) => {
-        if (typeof requestAnimationFrame !== "function") {
-          setTimeout(resolve, 50);
-          return;
-        }
-        requestAnimationFrame(() => requestAnimationFrame(resolve));
-      });
-    }
-
-    function scrollToRange(range) {
-      const element = range?.startContainer?.parentElement;
-      const target = element?.closest("[data-chat-node-key]") || element;
-      if (target?.scrollIntoView)
-        target.scrollIntoView({ block: "center", behavior: "smooth" });
-    }
-
-    function SessionFind(p) {
-      const { t, api } = p,
-        anchor = React.useRef(null),
-        field = React.useRef(null),
-        ranges = React.useRef([]),
-        indexRef = React.useRef(0),
-        openRef = React.useRef(false);
-      const [open, setOpen] = React.useState(false),
-        [query, setQuery] = React.useState(""),
-        [match, setMatch] = React.useState({ total: 0, index: 0 }),
-        [note, setNote] = React.useState(""),
-        [tick, setTick] = React.useState(0),
-        [box, setBox] = React.useState(null);
-      openRef.current = open;
-
-      function paint(index, scroll = true) {
-        const total = ranges.current.length;
-        if (!total) {
-          clearHighlights();
-          indexRef.current = 0;
-          setMatch({ total: 0, index: 0 });
-          return;
-        }
-        const at = stepMatch(index, total, 0);
-        indexRef.current = at;
-        setMatch({ total, index: at });
-        paintHighlights(ranges.current, at);
-        if (scroll) scrollToRange(ranges.current[at]);
-      }
-
-      function close() {
-        setOpen(false);
-        ranges.current = [];
-        indexRef.current = 0;
-        setMatch({ total: 0, index: 0 });
-        setNote("");
-        clearHighlights();
-      }
-
-      function show() {
-        const el = anchor.current;
-        if (el) {
-          const rect = el.getBoundingClientRect();
-          setBox({
-            top: Math.round(rect.bottom + 6),
-            right: Math.round(Math.max(8, window.innerWidth - rect.right)),
-          });
-        }
-        setOpen(true);
-        requestAnimationFrame(() => {
-          field.current?.focus();
-          field.current?.select();
-        });
-      }
-
-      React.useEffect(() => {
-        if (!open) return;
-        const term = query.trim();
-        if (!term) {
-          ranges.current = [];
-          indexRef.current = 0;
-          setMatch({ total: 0, index: 0 });
-          clearHighlights();
-          return;
-        }
-        const timer = setTimeout(() => {
-          ranges.current = collectMatches(term, MATCH_LIMIT);
-          paint(0);
-        }, 140);
-        return () => clearTimeout(timer);
-      }, [open, query, tick]);
-
-      React.useEffect(() => {
-        function onKey(e) {
-          // Cmd/Ctrl+F belongs to this conversation while it is open.
-          if (
-            (e.metaKey || e.ctrlKey) &&
-            !e.altKey &&
-            !e.shiftKey &&
-            e.key.toLowerCase() === "f"
-          ) {
-            e.preventDefault();
-            e.stopPropagation();
-            if (openRef.current) {
-              field.current?.focus();
-              field.current?.select();
-            } else show();
-            return;
-          }
-          if (e.key === "Escape" && openRef.current) {
-            e.preventDefault();
-            e.stopPropagation();
-            close();
-          }
-        }
-        window.addEventListener("keydown", onKey, true);
-        return () => {
-          window.removeEventListener("keydown", onKey, true);
-          clearHighlights();
-        };
-      }, []);
-
-      async function loadOlder() {
-        setNote(t("findLoading"));
-        const before = transcriptLength();
-        try {
-          await api.loadOlder(p.sessionId);
-          // The transcript repaints asynchronously; measure after it settles so
-          // a page that did arrive is never reported as "nothing left".
-          await nextPaint();
-          setTick((n) => n + 1);
-          setNote(transcriptLength() === before ? t("findMoreNone") : "");
-        } catch (e) {
-          setNote(`${t("findFailed")}: ${e?.message ?? e}`);
-        }
-      }
-
+    function SearchTrigger(p) {
+      const { t } = p;
       return h(
-        React.Fragment,
-        null,
-        h(
-          "button",
-          {
-            ref: anchor,
-            type: "button",
-            className: "gp-find-open",
-            title: t("findOpen"),
-            "aria-label": t("findOpen"),
-            "aria-expanded": open,
-            onClick: () => (openRef.current ? close() : show()),
+        "button",
+        {
+          type: "button",
+          className: "gp-find-open",
+          title: t("searchOpen"),
+          "aria-label": t("searchOpen"),
+          onClick: () => {
+            window.dispatchEvent(new Event(SEARCH_OPEN_EVENT));
           },
-          h(
-            "svg",
-            {
-              width: 15,
-              height: 15,
-              viewBox: "0 0 16 16",
-              fill: "none",
-              "aria-hidden": "true",
-              focusable: "false",
-            },
-            h("circle", {
-              cx: 7,
-              cy: 7,
-              r: 4.6,
-              stroke: "currentColor",
-              strokeWidth: 1.4,
-            }),
-            h("path", {
-              d: "M10.6 10.6L14 14",
-              stroke: "currentColor",
-              strokeWidth: 1.4,
-              strokeLinecap: "round",
-            }),
-          ),
-        ),
-        open &&
-          h(
-            "div",
-            {
-              className: "gp-findbar",
-              "data-gp-find-ui": "",
-              role: "dialog",
-              "aria-label": t("findOpen"),
-              style: box ?? undefined,
-            },
-            h("input", {
-              ref: field,
-              value: query,
-              placeholder: t("findPlaceholder"),
-              "aria-label": t("findPlaceholder"),
-              onChange: (e) => setQuery(e.currentTarget.value),
-              onKeyDown: (e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  paint(indexRef.current + (e.shiftKey ? -1 : 1));
-                }
-              },
-            }),
-            h(
-              "span",
-              { className: "gp-find-count", "aria-live": "polite" },
-              match.total ? `${match.index + 1}/${match.total}` : t("findNone"),
-            ),
-            h(
-              "button",
-              {
-                type: "button",
-                title: t("findPrev"),
-                "aria-label": t("findPrev"),
-                disabled: match.total === 0,
-                onClick: () => paint(indexRef.current - 1),
-              },
-              "↑",
-            ),
-            h(
-              "button",
-              {
-                type: "button",
-                title: t("findNext"),
-                "aria-label": t("findNext"),
-                disabled: match.total === 0,
-                onClick: () => paint(indexRef.current + 1),
-              },
-              "↓",
-            ),
-            h(
-              "button",
-              {
-                type: "button",
-                title: t("findClose"),
-                "aria-label": t("findClose"),
-                onClick: close,
-              },
-              "✕",
-            ),
-            note ? h("div", { className: "gp-find-note" }, note) : null,
-            h(
-              "button",
-              { type: "button", className: "gp-find-more", onClick: loadOlder },
-              t("findMore"),
-            ),
-            h("div", { className: "gp-find-hint" }, t("findHint")),
-          ),
+        },
+        searchIcon(),
       );
     }
 
@@ -2496,7 +2175,7 @@ window.__ModuleLoader__.load({
           ) {
             const style = document.createElement("style");
             style.setAttribute("data-plugin-css", "local-global-pins-find");
-            style.textContent = FIND_CSS;
+            style.textContent = TRIGGER_CSS;
             document.head.append(style);
           }
           return () => {
@@ -2512,16 +2191,8 @@ window.__ModuleLoader__.load({
               id: "local-global-pins-find",
               order: -20,
               locale: "local.globalPins",
-              inject: () => ({
-                api: {
-                  loadOlder: async (sessionId) => {
-                    const binding = ctx.sessions.binding(sessionId);
-                    if (binding) await binding.session.loadOlder();
-                  },
-                },
-              }),
             },
-            SessionFind,
+            SearchTrigger,
           ),
         );
         ctx.slots.inject("sidebar.workspaces", () =>
@@ -2579,8 +2250,6 @@ window.__ModuleLoader__.load({
         );
       },
       test: {
-        findMatches,
-        stepMatch,
         reconcile,
         reconcilePins,
         move,
