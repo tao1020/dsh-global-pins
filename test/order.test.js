@@ -30,6 +30,11 @@ const {
   isWorkday,
   recentWindowStart,
   withinRecentDays,
+  normalizeSearch,
+  compactSearch,
+  includesAllTerms,
+  titleRelevance,
+  searchMatchFlags,
 } = plugin.test;
 test("new pins prepend; unpin then repin regains first place", () => {
   assert.deepEqual(plain(reconcilePins(["new", "a", "b"], ["b", "a"])), [
@@ -189,4 +194,64 @@ test("the working-day window includes today's sessions and stops at its start", 
   assert.equal(withinRecentDays(wednesday.getTime(), "2026-12-2", 3), true);
   assert.equal(withinRecentDays(start.getTime(), "2026-12-2", 3), true);
   assert.equal(withinRecentDays(start.getTime() - 1000, "2026-12-2", 3), false);
+});
+
+test("search folding ignores case, width, spacing and punctuation", () => {
+  assert.equal(compactSearch("  Alpha...Release!  "), "alpharelease");
+  assert.equal(compactSearch("ＡＬＰＨＡ－ＲＥＬＥＡＳＥ"), "alpharelease");
+  assert.equal(normalizeSearch("  Mixed CASE  "), "  mixed case  ");
+  assert.equal(includesAllTerms("Alpha-Release", ["alpha", "release"]), true);
+  assert.equal(includesAllTerms("ALPHA   RELEASE", ["alpha", "release"]), true);
+  assert.equal(includesAllTerms("Alpha", ["alpha", "release"]), false);
+  assert.equal(includesAllTerms("索引 重建", ["索引", "重建"]), true);
+});
+
+test("title relevance ranks exact and prefix titles above loose term hits", () => {
+  const terms = ["alpha", "release"],
+    query = "Alpha Release";
+  const exact = titleRelevance("alpha release", terms, query),
+    prefixed = titleRelevance("alpha release notes", terms, query),
+    loose = titleRelevance("alpha notes and a release", terms, query),
+    reordered = titleRelevance("release alpha", terms, query);
+  assert.equal(exact, 1200);
+  assert.equal(
+    titleRelevance("ＡＬＰＨＡ－ＲＥＬＥＡＳＥ", terms, query),
+    exact,
+    "full-width, spaced and hyphenated spellings score alike",
+  );
+  assert.ok(prefixed < exact, "a longer prefix title ranks below an exact one");
+  assert.ok(loose < prefixed, "scattered terms rank below a prefix");
+  assert.ok(reordered < prefixed, "reordered terms do not outrank a prefix");
+});
+
+test("match kinds map to title, message and mixed categories", () => {
+  assert.deepEqual(plain(searchMatchFlags({ match: "title" })), {
+    title: true,
+    body: false,
+  });
+  assert.deepEqual(plain(searchMatchFlags({ match: "body" })), {
+    title: false,
+    body: true,
+  });
+  assert.deepEqual(plain(searchMatchFlags({ match: "both" })), {
+    title: true,
+    body: true,
+  });
+  assert.deepEqual(plain(searchMatchFlags({ match: "mixed" })), {
+    title: false,
+    body: true,
+  });
+  assert.deepEqual(plain(searchMatchFlags({ hits: 0 })), {
+    title: true,
+    body: false,
+  });
+  assert.deepEqual(plain(searchMatchFlags({ hits: 4 })), {
+    title: false,
+    body: true,
+  });
+  assert.deepEqual(
+    plain(searchMatchFlags({})),
+    { title: false, body: true },
+    "a payload without match or hits is treated as a content hit",
+  );
 });

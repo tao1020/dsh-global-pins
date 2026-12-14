@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Global pinned conversations",
-    "description": "Collect pinned conversations across workspaces with drag ordering and recent-first sorting. Replaces the workspace browser; original membership is preserved."
+    "description": "Pin and organize conversations across workspaces. Search titles and messages with a local index. Workspace membership stays intact; disable to restore the original sidebar."
   }
 }

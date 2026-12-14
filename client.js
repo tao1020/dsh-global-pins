@@ -4,6 +4,7 @@ window.__ModuleLoader__.load({
     const React = require("react"),
       h = React.createElement;
     const KEY = "local.global-pins.v1";
+    const COMMITTED = KEY + ":saved";
     // Host route that serves the plugin's own conversation index. It answers
     // loopback same-origin requests only; see index.js.
     const SEARCH_ENDPOINT = "/api/local-global-pins/search";
@@ -224,9 +225,121 @@ window.__ModuleLoader__.load({
         ordinary: ids.filter((id) => !pins.has(id) || archive.has(id)),
       };
     }
+    // Search text is folded once here so titles, workspace names and query
+    // terms agree on case, full-width forms and spacing. Compacting drops every
+    // separator so "Alpha  Release", "alpha-release" and "alpharelease" rank
+    // as the same title while the original text is still what gets displayed.
+    function normalizeSearch(value) {
+      return String(value ?? "")
+        .normalize("NFKC")
+        .toLowerCase();
+    }
+    function compactSearch(value) {
+      return normalizeSearch(value).replace(/[^\p{L}\p{N}]+/gu, "");
+    }
+    function includesAllTerms(text, terms) {
+      const flat = normalizeSearch(text),
+        compact = compactSearch(text);
+      return terms.every((term) => {
+        const normalized = normalizeSearch(term);
+        if (normalized === "") return true;
+        if (flat.includes(normalized)) return true;
+        const piece = compactSearch(normalized);
+        return piece !== "" && compact.includes(piece);
+      });
+    }
+    // Higher is a better title match. The compact phrase comparison comes
+    // first (exact, prefix, then anywhere); otherwise every query term found
+    // in the title adds weight, with a bonus when the terms stay in order.
+    function titleRelevance(titleText, terms, query) {
+      const phrase = compactSearch(query),
+        compact = compactSearch(titleText);
+      if (phrase === "" || compact === "") return 0;
+      if (compact === phrase) return 1200;
+      if (compact.startsWith(phrase))
+        return 1000 - Math.min(120, compact.length - phrase.length);
+      const at = compact.indexOf(phrase);
+      if (at >= 0) return 800 - Math.min(200, at);
+      let score = 0,
+        cursor = 0,
+        ordered = true;
+      for (const term of terms) {
+        const piece = compactSearch(term);
+        if (piece === "") continue;
+        const position = compact.indexOf(piece);
+        if (position < 0) continue;
+        score += 60;
+        if (compact.startsWith(piece)) score += 30;
+        if (position < cursor) ordered = false;
+        cursor = position + piece.length;
+      }
+      if (ordered && terms.length > 1) score += 20;
+      return score;
+    }
+    // The Host may describe which field matched. A title-only hit must not
+    // borrow the body snippet; "mixed" only satisfies the query across fields,
+    // so it is a content hit. Older payloads have no `match`: a zero hit count
+    // means the title matched and anything else is content.
+    function searchMatchFlags(item) {
+      const kind = item?.match;
+      if (kind === "title") return { title: true, body: false };
+      if (kind === "body") return { title: false, body: true };
+      if (kind === "both") return { title: true, body: true };
+      if (kind === "mixed") return { title: false, body: true };
+      const hits = item?.hits;
+      if (typeof hits !== "number" || !Number.isFinite(hits))
+        return { title: false, body: true };
+      return hits === 0
+        ? { title: true, body: false }
+        : { title: false, body: true };
+    }
     function clean(value) {
+      const extra = {};
+      for (const field of [
+        "aliases",
+        "projects",
+        "colors",
+        "sessionProjects",
+        "memberships",
+        "fold",
+      ]) {
+        if (value?.[field] && typeof value[field] === "object")
+          extra[field] = Object.fromEntries(
+            Object.entries(value[field]).filter(
+              ([k, v]) =>
+                !["__proto__", "constructor", "prototype"].includes(k) &&
+                typeof v === (field === "fold" ? "boolean" : "string"),
+            ),
+          );
+      }
+      for (const field of [
+        "groups",
+        "locked",
+        "workspaceOrder",
+        "pinnedWorkspaces",
+        "hiddenWorkspaces",
+      ])
+        if (Array.isArray(value?.[field]))
+          extra[field] = [
+            ...new Set(value[field].filter((x) => typeof x === "string")),
+          ];
+      for (const field of [
+        "showArchived",
+        "pinsOpen",
+        "previews",
+        "recentWorkdays",
+        "searchArchived",
+      ])
+        if (typeof value?.[field] === "boolean") extra[field] = value[field];
+      if (["flat", "project", "custom"].includes(value?.view))
+        extra.view = value.view;
+      if ([1, 3, 7, 14, 30].includes(value?.recentDays))
+        extra.recentDays = value.recentDays;
       return {
-        mode: value?.mode === "manual" ? "manual" : "recent",
+        ...extra,
+        mode: ["manual", "hybrid"].includes(value?.mode)
+          ? value.mode
+          : "recent",
         // Which header tab is open: pinned conversations or today's activity.
         tab: value?.tab === "recent" ? "recent" : "pins",
         orders: Object.fromEntries(
@@ -237,35 +350,138 @@ window.__ModuleLoader__.load({
         ),
       };
     }
+    const stripNumber = (text) =>
+      text.replace(/^\s*\d+\s*[-–—]\s*(?=\[[^\]]+\])/u, "");
+    function shortName(name) {
+      const parts = name.split(/[\s._/\\-]+/u).filter(Boolean);
+      if (Array.from(name).length > 7 && parts.length > 1)
+        return (
+          parts
+            .filter(
+              (x) =>
+                !["plugin", "service", "monorepo"].includes(x.toLowerCase()),
+            )
+            .map((x) => Array.from(x)[0])
+            .join("")
+            .slice(0, 6)
+            .toUpperCase() || name
+        );
+      return Array.from(name)
+        .slice(0, /\p{Script=Han}/u.test(name) ? 4 : 6)
+        .join("");
+    }
+    function tint(name) {
+      let seed = 0;
+      for (const c of name) seed = (seed * 31 + c.codePointAt(0)) >>> 0;
+      const hue = seed % 360;
+      const component = (n) => {
+        const k = (n + hue / 30) % 12;
+        return Math.round(
+          255 * (0.51 - 0.22 * Math.max(-1, Math.min(k - 3, 9 - k, 1))),
+        )
+          .toString(16)
+          .padStart(2, "0");
+      };
+      return "#" + [0, 8, 4].map(component).join("");
+    }
+    async function localData(op, suffix = "", body, signal) {
+      const response = await fetch(`${SEARCH_ENDPOINT}?op=${op}${suffix}`, {
+        signal,
+        cache: "no-store",
+        headers: {
+          accept: "application/json",
+          ...(body
+            ? { "content-type": "application/json", "X-Global-Pins": "1" }
+            : {}),
+        },
+        ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.ok)
+        throw Object.assign(new Error(data.error || String(response.status)), {
+          status: response.status,
+        });
+      return data;
+    }
     const en = {
+      alias: "Alias",
+      project: "Project",
+      select: "Select",
+      lock: "Keep first",
+      unlock: "Release position",
+      hybrid: "Fixed first, then recent",
+      settings: "Settings",
+      batchArchive:
+        "Archive selected conversations? Active work will be skipped.",
+      skipped: "Skipped / failed",
+      done: "Completed",
+      group: "Group",
+      today: "Today",
+      yesterday: "Yesterday",
+      older: "Earlier",
+      emptyWindow: "No recent conversations",
+      flat: "Flat",
+      custom: "Custom groups",
+      onlyCurrent: "Only current workspace",
+      hidden: "Hidden workspaces",
+      preferences: "Preferences",
+      newGroup: "New group",
+      ungroup: "No group",
+      preview: "Preview conversations",
+      exportPrefs: "Export settings",
+      importPrefs: "Import settings",
+      syncError: "Settings not saved. Reload to retry.",
+      hide: "Hide",
+      fixed: "Fixed",
+      waiting: "Waiting for input",
+      failed: "Failed",
       pins: "Pinned",
       workspaces: "Workspaces",
+      collapseAll: "Collapse all",
+      expandAll: "Expand all",
       recent: "Last updated",
       recentSessions: "Recent",
       manual: "Manual order",
       empty: "Pin a conversation or drag it here",
       emptyRecent: "No conversations in the last 3 working days",
-      searchOpen: "Search sessions and content",
-      searchPlaceholder: "Search session names or content",
+      searchOpen: "Search session titles and messages",
+      searchEntry: "Search titles and messages",
+      searchPlaceholder: "Search titles or messages",
       searching: "Searching session history…",
       noMatches: "No matching sessions",
+      noMatchesHint: "Try fewer words or check the Archived switch.",
+      searchEmptyTitle: "Find a conversation",
+      searchEmptyHint:
+        "Search session titles and message text. Archived chats are included by default.",
+      searchResults: "{n} conversations",
+      searchScopeNote: "Titles and messages only",
+      clearSearch: "Clear search",
       searchMore: "Showing the first {n} results. Narrow your search.",
       searchFailed: "Search failed",
-      groupSessions: "Sessions",
+      groupSessions: "Title matches",
       groupWorkspaces: "Workspaces",
-      groupContent: "Content",
+      groupContent: "Message matches",
       searchTabs: "Result categories",
       tabAll: "All",
-      tabSessions: "Chats",
+      tabSessions: "Titles",
       tabWorkspaces: "Workspaces",
-      tabContent: "Content",
+      tabContent: "Messages",
       emptyTab: "No matches in this category",
+      matchTitle: "Title",
+      matchBody: "Message",
+      matchBoth: "Title + message",
+      matchWorkspace: "Workspace",
       searchIndexing: "Reading stored conversations… {i}/{n}",
       searchIndexingFirst: "Reading stored conversations…",
       searchArchived: "Archived",
       searchArchivedHint: "Also search archived conversations",
       chipArchived: "Archived",
-      searchHint: "↑↓ to select · Enter to open · Esc to close",
+      searchHint: "↑↓ select · Enter open · Esc close",
+      searchTabHint: "Tab to categories, then ← →",
+      timeJustNow: "just now",
+      timeMinutes: "{n}m ago",
+      timeHours: "{n}h ago",
+      timeDays: "{n}d ago",
       locate: "Jump to current session",
       new: "New session",
       add: "Add workspace",
@@ -297,6 +513,15 @@ window.__ModuleLoader__.load({
         "Archiving stops and deletes the items above; a deleted scheduled task cannot be restored.",
       archiveAndStop: "Archive and stop",
       activityTurn: "A turn is still running",
+      unsaved: "Changes not saved. Export before reloading.",
+      retrySave: "Retry",
+      reloadSettings: "Reload from disk",
+      discardChanges: "Discard unsaved changes and load settings from disk?",
+      approval: "Waiting for approval",
+      question: "Waiting for an answer",
+      planReview: "Waiting for plan review",
+      workdays: "3 working days",
+      days: "{n} days",
       activitySchedule: "Scheduled task",
       activityJob: "Background task",
       activitySubagent: "Running subagent",
@@ -306,34 +531,82 @@ window.__ModuleLoader__.load({
         "Order changed during the operation. Pin state saved; drag again to reorder.",
     };
     const zh = {
+      alias: "别名",
+      project: "项目",
+      select: "多选",
+      lock: "固定在前",
+      unlock: "解除固定",
+      hybrid: "固定优先，其余按最近更新",
+      settings: "插件设置",
+      batchArchive: "归档所选会话？有未结束活动的会话会自动跳过。",
+      skipped: "跳过或失败",
+      done: "已处理",
+      group: "分组",
+      today: "今天",
+      yesterday: "昨天",
+      older: "更早",
+      emptyWindow: "这段时间没有最近会话",
+      flat: "平铺",
+      custom: "自定义分组",
+      onlyCurrent: "仅展开当前工作区",
+      hidden: "隐藏的工作区",
+      preferences: "偏好设置",
+      newGroup: "新建分组",
+      ungroup: "未分组",
+      preview: "悬停预览会话",
+      exportPrefs: "导出设置",
+      importPrefs: "导入设置",
+      syncError: "设置未保存，请刷新后重试。",
+      hide: "隐藏",
+      fixed: "固定",
+      waiting: "等待处理",
+      failed: "执行失败",
       pins: "全局置顶",
       workspaces: "工作区",
+      collapseAll: "全部收起",
+      expandAll: "全部展开",
       recent: "最近更新",
       recentSessions: "最近会话",
       manual: "手动排序",
       empty: "置顶会话或拖拽到这里",
       emptyRecent: "最近三个工作日还没有会话活动",
-      searchOpen: "搜索会话和内容",
-      searchPlaceholder: "搜索会话名称或内容",
+      searchOpen: "搜索会话标题和消息",
+      searchEntry: "搜索标题和消息",
+      searchPlaceholder: "搜索标题或消息",
       searching: "正在搜索会话历史…",
       noMatches: "无匹配会话",
+      noMatchesHint: "试试减少关键词，或检查“含归档”开关。",
+      searchEmptyTitle: "找一段会话",
+      searchEmptyHint: "搜索会话标题和消息正文；默认包含已归档会话。",
+      searchResults: "{n} 个会话",
+      searchScopeNote: "仅搜索标题与消息",
+      clearSearch: "清空搜索",
       searchMore: "仅显示前 {n} 条结果，请缩小搜索范围。",
       searchFailed: "搜索失败",
-      groupSessions: "会话",
+      groupSessions: "标题命中",
       groupWorkspaces: "工作区",
-      groupContent: "内容",
+      groupContent: "正文命中",
       searchTabs: "结果分类",
       tabAll: "全部",
-      tabSessions: "聊天",
+      tabSessions: "标题",
       tabWorkspaces: "工作区",
-      tabContent: "内容",
+      tabContent: "正文",
       emptyTab: "这个分类下没有匹配",
+      matchTitle: "标题",
+      matchBody: "正文",
+      matchBoth: "标题 + 正文",
+      matchWorkspace: "工作区",
       searchIndexing: "正在读取全部会话（{i}/{n}）…",
       searchIndexingFirst: "正在读取全部会话…",
       searchArchived: "含归档",
       searchArchivedHint: "同时搜索已归档的会话",
       chipArchived: "归档",
       searchHint: "↑↓ 选择 · Enter 打开 · Esc 关闭",
+      searchTabHint: "Tab 到分类栏后用 ← → 切换",
+      timeJustNow: "刚刚",
+      timeMinutes: "{n} 分钟前",
+      timeHours: "{n} 小时前",
+      timeDays: "{n} 天前",
       locate: "定位当前会话",
       new: "新会话",
       add: "添加工作区",
@@ -364,6 +637,15 @@ window.__ModuleLoader__.load({
         "归档会立即停止并删除上面这些活动；被删除的定时任务无法恢复。",
       archiveAndStop: "归档并停止",
       activityTurn: "有一轮对话正在运行",
+      unsaved: "修改未保存。重新读取前可先导出设置。",
+      retrySave: "重试",
+      reloadSettings: "重新读取",
+      discardChanges: "放弃未保存的修改，重新读取磁盘设置？",
+      approval: "等待审批",
+      question: "等待回答",
+      planReview: "等待确认计划",
+      workdays: "3 个工作日",
+      days: "{n} 天",
       activitySchedule: "定时任务",
       activityJob: "后台任务",
       activitySubagent: "子代理正在运行",
@@ -371,8 +653,221 @@ window.__ModuleLoader__.load({
       invalidOrder: "保存的排序数据无效",
       orderChanged: "操作期间排序已变化。置顶状态已保存，请重新拖拽排序。",
     };
-    const css = `.gp{min-height:0;overflow:auto;padding:8px;font:inherit;color:var(--dsw-alias-label-primary);flex:1}.gp button,.gp input,.gp select{font:inherit;color:inherit}.gp button{cursor:pointer;background:transparent;border:0;border-radius:7px;padding:6px}.gp button:hover,.gp-row:hover,.gp-row[data-selected=true]{background:var(--dsw-alias-bg-layer-2)}.gp .gp-title:hover{background:transparent}.gp button:focus-visible,.gp input:focus-visible,.gp select:focus-visible{outline:2px solid currentColor;outline-offset:1px}.gp-header{display:flex;align-items:center;gap:4px;margin:12px 0 5px}.gp-header strong{flex:1;font-size:13px;color:var(--dsw-alias-label-secondary)}.gp-tabs{display:flex;flex:1;gap:2px;min-width:0;overflow:hidden}.gp-tab{flex:none;padding:4px 10px;border-radius:7px;border:1px solid transparent;font-size:12px;white-space:nowrap;color:var(--dsw-alias-label-secondary)}.gp-tab[aria-selected=true]{background:var(--dsw-alias-bg-base);border-color:var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary);font-weight:600}.gp-tab:hover{color:var(--dsw-alias-label-primary)}.gp input,.gp select{box-sizing:border-box;max-width:100%;background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l1);border-radius:6px;padding:5px}.gp-row{display:flex;align-items:center;min-height:36px;border-radius:8px;gap:2px}.gp-title{flex:1;text-align:left;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.gp-actions{display:flex;align-items:center}.gp-menu{padding:4px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;display:flex;flex-wrap:wrap}.gp-note{font-size:12px;color:var(--dsw-alias-label-secondary);padding:8px}.gp-error{padding:8px;overflow-wrap:anywhere;border:1px solid currentColor}.gp-drop{min-height:40px;border-radius:8px}.gp-group{margin-top:12px}.gp-row[draggable=true]{cursor:grab}.gp-sort{position:relative}.gp-sort summary{list-style:none;cursor:pointer;border-radius:7px;padding:4px 8px;font-size:20px;line-height:1}.gp-sort summary::-webkit-details-marker{display:none}.gp-sort summary:hover{background:var(--dsw-alias-bg-layer-2)}.gp-sort summary:focus-visible{outline:2px solid currentColor}.gp-sort-options{position:absolute;right:0;top:100%;z-index:10;min-width:160px;padding:5px;background:var(--dsw-specific-menu,#303136f0);background-color:var(--dsw-specific-menu,#303136f0);backdrop-filter:blur(18px) saturate(1.5);-webkit-backdrop-filter:blur(18px) saturate(1.5);border:1px solid var(--dsw-alias-border-l2);border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,.35)}.gp-sort-options button{display:flex;justify-content:space-between;gap:20px;width:100%;text-align:left;padding:9px}.gp-sort-options span{width:1em}.gp-search-open{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0}.gp-find{position:fixed;inset:0;z-index:50;display:flex;align-items:flex-start;justify-content:center;padding:12vh 16px 16px;background:rgba(0,0,0,.28)}.gp-find-panel{display:flex;flex-direction:column;width:min(680px,100%);max-height:64vh;background:var(--dsw-alias-bg-overlay);border:1px solid var(--dsw-alias-border-l1);border-radius:14px;box-shadow:0 12px 40px rgba(0,0,0,.25);overflow:hidden}.gp-find-head{display:flex;align-items:center;gap:8px;padding:10px}.gp-find-input{flex:1;min-width:0;padding:9px 11px;border:1px solid var(--dsw-alias-border-l1);border-radius:9px;background:var(--dsw-alias-bg-base)}.gp-find-archive{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--dsw-alias-label-secondary);cursor:pointer;white-space:nowrap;user-select:none}.gp-find-archive input{width:auto;margin:0;padding:0;accent-color:currentColor;cursor:pointer}.gp-find-chip{margin-right:6px;padding:0 5px;border:1px solid var(--dsw-alias-border-l1);border-radius:999px;font-size:10px;color:var(--dsw-alias-label-secondary)}.gp-find-results{flex:1;min-height:0;overflow:auto;padding:0 6px 6px}.gp-find-row{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"title where" "snippet snippet";gap:2px 10px;width:100%;padding:8px 10px;border-radius:8px;text-align:left}.gp-find-row[data-active=true]{background:var(--dsw-alias-bg-layer-2)}.gp-find-title{grid-area:title;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.gp-find-where{grid-area:where;font-size:12px;color:var(--dsw-alias-label-secondary)}.gp-find-snippet{grid-area:snippet;font-size:12px;color:var(--dsw-alias-label-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.gp-find-group{padding:10px 12px 2px;font-size:11px;font-weight:600;letter-spacing:.02em;color:var(--dsw-alias-label-secondary)}.gp-find-status{padding:6px 12px;font-size:12px;color:var(--dsw-alias-label-secondary)}.gp-find-hint{padding:6px 12px;font-size:12px;color:var(--dsw-alias-label-secondary)}.gp-find-tabs{display:flex;gap:4px;padding:7px 10px;border-top:1px solid var(--dsw-alias-border-l1);overflow-x:auto}.gp-find-tab{flex:none;display:inline-flex;align-items:center;gap:5px;padding:4px 10px;border:1px solid transparent;border-radius:999px;font-size:12px;white-space:nowrap;color:var(--dsw-alias-label-secondary)}.gp-find-tab:hover,.gp-find-tab:focus-visible{color:var(--dsw-alias-label-primary)}.gp-find-tab[aria-selected=true]{background:var(--dsw-alias-bg-base);border-color:var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary);font-weight:600}.gp-find-count{font-size:11px;font-variant-numeric:tabular-nums;opacity:.65}.gp-find-mark{background:transparent;color:inherit;font-weight:700;text-decoration:underline;text-decoration-thickness:1.5px;text-underline-offset:2px;text-decoration-color:color-mix(in oklab,currentColor 55%,transparent)}`;
+    const css = `.gp{min-height:0;overflow:auto;padding:4px 8px 12px;font:inherit;color:var(--dsw-alias-label-primary);flex:1;container-type:inline-size;scrollbar-gutter:stable;background:transparent;color-scheme:inherit;
+--gp-ink:var(--dsw-alias-label-primary,CanvasText);
+--gp-muted:color-mix(in oklab,var(--gp-ink) 72%,transparent);
+--gp-line:color-mix(in oklab,var(--gp-ink) 12%,transparent);
+--gp-line-strong:color-mix(in oklab,var(--gp-ink) 20%,transparent);
+--gp-well:color-mix(in oklab,var(--gp-ink) 5%,transparent);
+--gp-hover:color-mix(in oklab,var(--gp-ink) 7%,transparent);
+--gp-selected:color-mix(in oklab,var(--gp-ink) 10%,transparent);
+--gp-accent:var(--dsw-alias-brand-primary,Highlight)}
+.gp{font-size:13px}
+.gp :where(button,input,select){font:inherit;color:inherit;box-sizing:border-box}
+.gp :where(button){cursor:pointer;background:transparent;border:0;border-radius:8px;padding:6px}
+.gp :where(button):hover,.gp-row:hover{background:var(--gp-hover)}
+.gp .gp-title:hover{background:transparent}
+.gp :where(button,input,select):focus-visible{outline:2px solid var(--gp-accent);outline-offset:1px}
+.gp :where(input,select){max-width:100%;background:var(--dsw-alias-bg-base);border:1px solid var(--gp-line);border-radius:7px;padding:5px 7px}
+.gp-header{margin:8px 0 4px;display:flex;align-items:center;gap:4px;background:transparent;border:0;padding:0 4px}
+.gp-header strong{flex:1;min-width:0;font-size:12px;font-weight:600;color:var(--gp-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gp-section{margin-top:16px;padding:12px 8px 0;border-top:1px solid var(--gp-line)}
+.gp-group .gp-header strong{color:var(--gp-ink)}
+.gp-workspace-toggle{display:flex;align-items:center;gap:6px;flex:1;min-width:0;min-height:30px;padding:3px 6px 3px 2px;text-align:left}
+.gp-chevron{flex:none;width:16px;text-align:center;color:var(--gp-muted);font-size:15px;line-height:1}
+.gp-fold-all{font-size:11px;color:var(--gp-muted);padding:5px 7px}
+.gp-header+.gp-row{margin-top:2px}
+.gp-group+.gp-group,.gp-pins+.gp-group{margin-top:14px}
+.gp-pins{display:flex;flex-direction:column;gap:1px}
+.gp-group{margin-top:8px;padding-top:0}
+.gp-recent{margin-top:8px}
+.gp-actions-row{justify-content:space-between;flex-wrap:wrap;padding:0}
+.gp-header.gp-actions-row{margin:0 0 4px}
+.gp-action{display:inline-flex;align-items:center;gap:6px;min-height:30px;padding:0 8px;font-size:12px;white-space:nowrap;color:var(--gp-muted)}
+.gp-action:hover{color:var(--gp-ink)}
+.gp-action-primary{font-size:13px;font-weight:600;color:var(--gp-ink)}
+.gp-toolbar{flex-wrap:wrap;gap:6px 2px;padding:0 0 2px;margin:0 0 5px}
+.gp-toolbar strong{font-size:12px}
+.gp-tabs{display:flex;flex:1;gap:2px;min-width:0;overflow-x:auto;scrollbar-width:none}
+.gp-tabs::-webkit-scrollbar{display:none}
+.gp-tab{position:relative;flex:none;display:inline-flex;align-items:center;gap:6px;padding:6px 7px 8px;border-radius:5px;font-size:12px;white-space:nowrap;color:var(--gp-muted)}
+.gp-tab[aria-selected=true]{color:var(--gp-ink);font-weight:600}
+.gp-tab[aria-selected=true]::after{content:"";position:absolute;inset:auto 7px 0;border-bottom:2px solid var(--gp-accent);border-radius:2px}
+.gp-tab:hover{color:var(--dsw-alias-label-primary)}
+.gp-tab:focus-visible{outline-offset:-2px}
+.gp-tab .gp-count{flex:none}
+.gp-count{font-size:11px;font-weight:500;color:var(--gp-muted);font-variant-numeric:tabular-nums}
+.gp-search-open{display:flex;align-items:center;gap:8px;order:-1;flex:1 1 100%;width:100%;height:32px;padding:0 10px;border:1px solid var(--gp-line);border-radius:9px;background:var(--gp-well);color:var(--gp-muted);text-align:left}
+.gp-search-open:hover{border-color:var(--gp-line-strong);background:var(--gp-hover);color:var(--dsw-alias-label-primary)}
+.gp-search-open:disabled{opacity:.5;cursor:default}
+.gp-search-open svg{flex:none}
+.gp-search-label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
+.gp-kbd{flex:none;font:inherit;font-size:11px;color:var(--gp-muted)}
+.gp-fold{display:inline-flex;align-items:center;justify-content:center;width:20px;height:22px;padding:0;border-radius:6px;font-size:11px;line-height:1;color:var(--gp-muted)}
+.gp-fold:hover{background:var(--gp-hover);color:var(--dsw-alias-label-primary)}
+.gp-locate{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;color:var(--gp-muted)}
+.gp-locate:hover{color:var(--dsw-alias-label-primary);background:var(--gp-hover)}
+.gp-locate:disabled{opacity:.4;cursor:default}
+.gp-sort{position:relative}
+.gp-sort summary{list-style:none;cursor:pointer;border-radius:7px;padding:3px 7px;font-size:18px;line-height:1;color:var(--gp-muted)}
+.gp-sort summary::-webkit-details-marker{display:none}
+.gp-sort summary:hover{background:var(--gp-hover);color:var(--dsw-alias-label-primary)}
+.gp-sort summary:focus-visible{outline:2px solid var(--gp-accent)}
+.gp-sort-options{position:absolute;right:0;top:100%;z-index:10;min-width:160px;padding:5px;background:var(--dsw-alias-bg-overlay);backdrop-filter:blur(18px) saturate(1.5);-webkit-backdrop-filter:blur(18px) saturate(1.5);border:1px solid var(--dsw-alias-border-l2);border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,.35)}
+.gp-sort-options button{display:flex;justify-content:space-between;gap:20px;width:100%;text-align:left;padding:9px}
+.gp-sort-options span{width:1em}
+.gp-row{display:flex;align-items:center;min-height:32px;border-radius:8px;gap:2px;padding:0 4px 0 6px;position:relative}
+.gp-row[data-selected=true]{background:var(--gp-selected)}
+.gp-row[data-selected=true] .gp-title{font-weight:600}
+.gp-row[data-selected=true] .gp-title::before{content:"";position:absolute;left:0;top:25%;height:50%;border-left:3px solid var(--gp-accent);border-radius:3px}
+.gp-row[draggable=true]{cursor:grab}
+.gp-title{flex:1;text-align:left;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:4px 2px;border-radius:6px;font-size:12.5px}
+.gp-project{flex:none;max-width:min(6em,25%);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 5px;margin-right:3px;font-size:11px;line-height:1.35;border-radius:5px;background:color-mix(in oklab,var(--gp-tint) 15%,transparent);color:color-mix(in oklab,var(--gp-ink) 78%,var(--gp-tint))}
+.gp-row[data-checked=true]{background:var(--gp-selected);outline:1px solid var(--gp-line-strong);outline-offset:-1px}
+.gp-row input[type=checkbox]{width:14px;margin:0 3px;accent-color:var(--gp-accent)}
+.gp-preview{position:fixed;inset:auto;margin:0;box-sizing:border-box;pointer-events:none;width:min(340px,95vw);max-height:min(260px,80vh);overflow:hidden;padding:14px;border:1px solid var(--gp-line);border-radius:12px;background:var(--dsw-alias-bg-overlay);color:var(--gp-ink);box-shadow:0 6px 26px #0002;overflow-wrap:anywhere;line-height:1.5;font-size:13px}
+.gp-preview small{display:block;color:var(--gp-muted)}
+.gp-preview p{margin:7px 0 0;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.gp-bulk{position:sticky;top:0;z-index:15;padding:6px;display:flex;align-items:center;gap:3px;flex-wrap:wrap;background:var(--dsw-alias-bg-overlay);border:1px solid var(--gp-line);border-radius:9px;font-size:12px}
+.gp-bulk select{width:auto;max-width:100%}
+.gp-settings{width:min(520px,90vw);max-height:80vh;padding:16px;overflow:auto;background:var(--dsw-alias-bg-overlay);color:var(--gp-ink);border:1px solid var(--gp-line);border-radius:14px;box-shadow:0 12px 48px #0003;font-size:13px}
+.gp-settings::backdrop{background:#0004}
+.gp-settings :is(header,label,section,footer){display:flex;align-items:center;gap:6px;padding:6px 0;flex-wrap:wrap}
+.gp-settings :is(header,section,footer){border-bottom:1px solid var(--gp-line)}
+.gp-settings :is(strong,span){flex:1;min-width:6em;overflow-wrap:anywhere}
+.gp-settings input{width:auto;max-width:10em}.gp-settings input[type=color]{width:30px;padding:2px}
+.gp-settings button{border:1px solid var(--gp-line)}
+.gp-bucket{display:flex;gap:6px;font-size:12px;text-align:left;color:var(--gp-muted);width:100%}
+.gp-actions{display:flex;align-items:center;justify-content:flex-end;flex:none;min-width:48px}
+.gp-row-actions{display:inline-flex;align-items:center}
+@media (hover:hover) and (pointer:fine){
+.gp-row .gp-actions{min-width:0;width:0;overflow:hidden}
+.gp-row[data-running=true] .gp-actions{width:22px}
+.gp-row:is(:hover,:focus-within) .gp-actions{width:48px;overflow:visible}
+.gp-row .gp-row-actions{opacity:0;pointer-events:none}
+.gp-row:is(:hover,:focus-within) .gp-row-actions{opacity:1;pointer-events:auto}
+.gp-row[data-running=true] .gp-spin{position:absolute;right:0}
+.gp-row[data-running=true]:is(:hover,:focus-within) .gp-spin{visibility:hidden}
+}
+@media (forced-colors:active){.gp-row[data-selected=true],.gp-find-row[data-active=true]{outline:1px solid Highlight;outline-offset:-1px}.gp-tab[aria-selected=true]::after{border-color:Highlight}}
+.gp-actions button{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;padding:0;color:var(--gp-muted);border-radius:6px}
+.gp-actions button:disabled{opacity:.4;cursor:default}
+.gp-actions button:enabled:hover{color:var(--dsw-alias-label-primary);background:transparent}
+.gp-actions svg{flex:none;display:block}
+.gp-spin{display:none;align-items:center;justify-content:center;width:24px;height:24px;color:var(--gp-muted)}
+.gp-row[data-running=true] .gp-spin{display:inline-flex}
+.gp-spin svg{animation:gp-spin-frame 1s linear infinite}
+@keyframes gp-spin-frame{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.gp-spin svg{animation:none}}
+.gp-completed{width:6px;height:6px;flex:none;border-radius:50%;margin:0 5px;background:var(--dsw-alias-state-success-primary)}
+.gp-state{display:inline-grid;place-items:center;width:14px;height:14px;flex:none;margin:0 3px;border-radius:50%;font:600 11px/1 system-ui;background:color-mix(in oklab,var(--state-color) 18%,transparent);color:color-mix(in oklab,var(--gp-ink) 62%,var(--state-color));--state-color:#cd9329}
+.gp-state[data-failure=true]{--state-color:#d15057}
+.gp-rename{display:flex;align-items:center;flex:1;min-width:0;gap:2px}
+.gp-rename input{min-width:0;width:100%;flex:1}
+.gp-menu{padding:4px;border:1px solid var(--gp-line);border-radius:10px;display:flex;flex-wrap:wrap}
+.gp-note{font-size:12px;color:var(--dsw-alias-label-secondary);padding:8px}
+.gp-empty{padding:16px 12px;border:1px dashed var(--gp-line-strong);border-radius:10px;text-align:center;font-size:12px;line-height:1.5;color:var(--gp-muted)}
+.gp-archive-toggle{display:flex;align-items:center;gap:7px;padding:8px 6px 2px;font-size:11px;color:var(--gp-muted);cursor:pointer;user-select:none}
+.gp-archive-toggle input{width:auto;margin:0;padding:0;accent-color:var(--gp-accent)}
+.gp-error{padding:8px;overflow-wrap:anywhere;border:1px solid currentColor}
+.gp-drop{min-height:40px;border-radius:8px}
+.gp-row,.gp-drop,.gp-group{position:relative}
+.gp [data-drop]::before{content:"";position:absolute;left:8px;right:8px;height:2px;background:var(--dsw-alias-brand-primary);z-index:2;pointer-events:none}
+.gp [data-drop]::after{content:"";position:absolute;left:5px;width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-brand-primary);z-index:2;pointer-events:none}
+.gp [data-drop="before"]::before{top:-1px}.gp [data-drop="before"]::after{top:-3px}
+.gp [data-drop="after"]::before,.gp [data-drop="end"]::before{bottom:-1px}
+.gp [data-drop="after"]::after,.gp [data-drop="end"]::after{bottom:-3px}
+.gp-row[data-flash=true]{animation:gp-flash 1.4s ease-out}
+@keyframes gp-flash{0%,55%{background:var(--gp-line-strong)}}
+@media (prefers-reduced-motion:reduce){.gp-row[data-flash=true]{animation:none}}
+.gp-find{position:fixed;inset:0;z-index:50;display:none;align-items:flex-start;justify-content:center;width:100%;height:100%;max-width:none;max-height:none;margin:0;border:0;padding:10vh 16px 16px;background:transparent;overflow:hidden;box-sizing:border-box}
+.gp-find[open]{display:flex;color:var(--gp-ink);overscroll-behavior:contain}
+.gp-find::backdrop{overflow:hidden;overscroll-behavior:contain;background:rgba(0,0,0,.3);backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px)}
+.gp-find-input::-webkit-search-cancel-button{display:none}
+.gp-find-panel{display:flex;flex-direction:column;width:min(760px,100%);max-height:min(72vh,720px);background:var(--dsw-alias-bg-overlay);border:1px solid var(--gp-line-strong);border-radius:16px;box-shadow:0 24px 64px rgba(0,0,0,.34),0 2px 8px rgba(0,0,0,.2);overflow:hidden;animation:gp-find-in .16s ease-out}
+@keyframes gp-find-in{from{opacity:0;transform:translateY(-6px) scale(.995)}}
+@media (prefers-reduced-motion:reduce){.gp-find-panel{animation:none}}
+.gp-find-head{display:flex;align-items:center;gap:8px;padding:12px}
+.gp-find-icon{display:inline-flex;align-items:center;justify-content:center;flex:none;width:26px;height:32px;color:var(--gp-muted)}
+.gp-find-icon svg{width:16px;height:16px}
+.gp-find-input{flex:1;min-width:0;height:34px;padding:0 10px;border:1px solid var(--gp-line);border-radius:9px;background:var(--dsw-alias-bg-base);font-size:14px;letter-spacing:.01em}
+.gp-find-input:focus-visible{border-color:var(--gp-accent);outline:2px solid var(--dsw-alias-brand-primary);outline-offset:0}
+.gp-find-clear{display:inline-flex;align-items:center;justify-content:center;flex:none;width:26px;height:26px;padding:0;border-radius:999px;font-size:16px;line-height:1;color:var(--gp-muted)}
+.gp-find-clear:hover{background:var(--gp-hover);color:var(--dsw-alias-label-primary)}
+.gp-find-archive{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--dsw-alias-label-secondary);cursor:pointer;white-space:nowrap;user-select:none}
+.gp-find-archive input{width:auto;margin:0;padding:0;accent-color:var(--gp-accent);cursor:pointer}
+.gp-find-results{flex:1;min-height:0;overflow:auto;padding:0 8px 8px;scroll-padding-top:34px}
+.gp-find-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;min-height:220px;padding:32px 24px;text-align:center;color:var(--gp-muted)}
+.gp-find-empty-icon{display:inline-flex;width:38px;height:38px;align-items:center;justify-content:center;border:1px solid var(--gp-line);border-radius:12px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-secondary)}
+.gp-find-empty-icon svg{width:18px;height:18px}
+.gp-find-empty strong{font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary)}
+.gp-find-empty>span:last-child{max-width:44ch;font-size:12px;line-height:1.55}
+.gp-find-row{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"title badge" "where where" "snippet snippet";gap:2px 10px;width:100%;padding:9px 11px;border:1px solid transparent;border-radius:10px;text-align:left;position:relative}
+.gp-find-row:hover{background:var(--gp-hover)}
+.gp-find-row[data-active=true]{background:var(--gp-hover);border-color:var(--gp-line);box-shadow:inset 2px 0 0 var(--gp-accent)}
+.gp-find-title{grid-area:title;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:500}
+.gp-find-badge{grid-area:badge;align-self:start;padding:1px 7px;border:1px solid var(--gp-line);border-radius:999px;font-size:10px;line-height:1.6;color:var(--gp-muted);white-space:nowrap;background:var(--dsw-alias-bg-base)}
+.gp-find-badge[data-match=matchBoth]{border-color:color-mix(in oklab,var(--gp-accent) 42%,var(--gp-line));color:var(--dsw-alias-label-primary)}
+.gp-find-where{grid-area:where;display:flex;align-items:center;gap:8px;min-width:0;font-size:11px;color:var(--gp-muted)}
+.gp-find-workspace{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gp-find-time{flex:none;font-variant-numeric:tabular-nums;opacity:.85}
+.gp-find-chip{flex:none;padding:0 5px;border:1px solid var(--gp-line);border-radius:999px;font-size:10px;line-height:1.6;color:var(--dsw-alias-label-secondary)}
+.gp-find-snippet{grid-area:snippet;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}
+.gp-find-group{display:flex;align-items:center;gap:8px;position:sticky;top:0;z-index:1;padding:9px 12px 4px;background:var(--dsw-alias-bg-overlay);font-size:11px;font-weight:600;letter-spacing:.03em;color:var(--gp-muted)}
+.gp-find-group .gp-find-count{margin-left:auto;height:15px;min-width:16px;font-size:9.5px}
+.gp-find-status{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 14px;font-size:12px;color:var(--dsw-alias-label-secondary)}
+.gp-find-status-hint{color:var(--gp-muted)}
+.gp-find-hint{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:8px 14px;border-top:1px solid var(--gp-line);font-size:11px;color:var(--gp-muted)}
+.gp-find-scope-note{margin-left:auto;opacity:.9}
+.gp-find-tabs{display:flex;gap:4px;padding:7px 10px 9px;border-top:1px solid var(--gp-line);overflow-x:auto;background:var(--dsw-alias-bg-overlay)}
+.gp-find-tab{flex:none;display:inline-flex;align-items:center;gap:5px;padding:4px 10px;border:1px solid transparent;border-radius:999px;font-size:12px;white-space:nowrap;color:var(--dsw-alias-label-secondary)}
+.gp-find-tab:hover,.gp-find-tab:focus-visible{color:var(--dsw-alias-label-primary)}
+.gp-find-tab[aria-selected=true]{background:var(--dsw-alias-bg-base);border-color:var(--gp-line-strong);color:var(--dsw-alias-label-primary);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.08)}
+.gp-find-count{font-size:10px;font-variant-numeric:tabular-nums;color:var(--gp-muted);padding:0 4px;border-radius:999px;background:var(--dsw-alias-bg-layer-2);line-height:1.6}
+.gp-find-count[data-zero=true]{opacity:.55}
+.gp-find-mark{background:var(--dsw-alias-bg-layer-2);background:color-mix(in oklab,var(--gp-accent) 18%,transparent);color:inherit;font-weight:600;border-radius:3px;padding:0 1px;text-decoration:none}
+.gp-find-tools{display:flex;align-items:center;gap:6px;flex:none}
+.gp-find-filter-toggle{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 9px;border:1px solid var(--gp-line);border-radius:999px;background:var(--dsw-alias-bg-base);font-size:12px;line-height:1;color:var(--dsw-alias-label-secondary);white-space:nowrap}
+.gp-find-filter-toggle:hover{border-color:var(--gp-line-strong);color:var(--dsw-alias-label-primary)}
+.gp-find-filter-toggle[aria-expanded=true]{border-color:var(--gp-accent);color:var(--dsw-alias-label-primary)}
+.gp-find-filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:8px 10px;flex:none;padding:0 12px 12px}
+.gp-find-field{display:flex;flex-direction:column;gap:4px;min-width:0;font-size:11px;color:var(--gp-muted)}
+.gp-find-field select{height:28px;font-size:12px;color:var(--dsw-alias-label-primary)}
+.gp-find-filters-foot{grid-column:1/-1;display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--dsw-alias-label-secondary)}
+.gp-find-check{display:inline-flex;align-items:center;gap:5px;cursor:pointer;user-select:none}
+.gp-find-check input{width:auto;margin:0;padding:0;accent-color:var(--gp-accent);cursor:pointer}
+.gp-find-reset{margin-left:auto;padding:2px 9px;border:1px solid var(--gp-line);border-radius:999px;font-size:12px;color:var(--dsw-alias-label-secondary)}
+.gp-find-reset:hover:enabled{border-color:var(--gp-line-strong);color:var(--dsw-alias-label-primary)}
+.gp-find-reset:disabled{opacity:.45;cursor:default}
+.gp-find-orig{color:var(--gp-muted);font-size:12px;font-weight:400}
+.gp-find-item{position:relative;display:block}
+.gp-find-item .gp-find-row{padding-right:88px}
+.gp-find-context-open{position:absolute;top:8px;right:8px;z-index:1;height:22px;padding:0 9px;border:1px solid var(--gp-line);border-radius:999px;background:var(--dsw-alias-bg-base);font-size:11px;line-height:1;color:var(--dsw-alias-label-secondary);white-space:nowrap}
+.gp-find-context-open:hover{border-color:var(--gp-line-strong);color:var(--dsw-alias-label-primary)}
+.gp-find-context{display:flex;flex-direction:column;flex:none;min-height:0;max-height:46%;margin:0 8px 8px;border:1px solid var(--gp-line-strong);border-radius:12px;background:var(--dsw-alias-bg-base);overflow:hidden}
+.gp-find-context-head{display:flex;align-items:center;gap:8px;padding:8px 10px;border-bottom:1px solid var(--gp-line);font-size:12px}
+.gp-find-context-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--gp-muted)}
+.gp-find-context-close{flex:none;width:22px;height:22px;padding:0;border-radius:999px;font-size:14px;line-height:1;color:var(--gp-muted)}
+.gp-find-context-close:hover{background:var(--gp-hover);color:var(--dsw-alias-label-primary)}
+.gp-find-context-list{flex:1;min-height:0;display:flex;flex-direction:column;gap:6px;overflow:auto;padding:8px;scroll-padding-block:8px}
+.gp-find-context-msg{display:flex;flex-direction:column;gap:2px;padding:7px 9px;border:1px solid transparent;border-radius:9px}
+.gp-find-context-msg[data-match=true]{border-color:color-mix(in oklab,var(--gp-accent) 45%,var(--gp-line));background:var(--dsw-alias-bg-layer-1)}
+.gp-find-context-msg[data-match=true][aria-current=true]{box-shadow:inset 2px 0 0 var(--gp-accent)}
+.gp-find-context-role{font-size:10px;font-weight:600;letter-spacing:.03em;color:var(--gp-muted)}
+.gp-find-context-text{font-size:12px;line-height:1.55;color:var(--dsw-alias-label-secondary);white-space:pre-wrap;overflow-wrap:anywhere}
+.gp-find-context-msg[data-match=true] .gp-find-context-text{color:var(--dsw-alias-label-primary)}
+.gp-find-context-status{padding:18px 14px;text-align:center;font-size:12px;color:var(--gp-muted)}
+.gp-find-context-foot{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:7px 10px;border-top:1px solid var(--gp-line);font-size:11px;color:var(--gp-muted)}
+.gp-find-context-foot button{height:24px;padding:0 9px;border:1px solid var(--gp-line);border-radius:999px;font-size:11px;line-height:1;color:var(--dsw-alias-label-secondary);white-space:nowrap}
+.gp-find-context-foot button:hover:enabled{border-color:var(--gp-line-strong);color:var(--dsw-alias-label-primary)}
+.gp-find-context-foot button:disabled{opacity:.45;cursor:default}
+.gp-find-context-pos{font-variant-numeric:tabular-nums}
+.gp-find-context-note{flex-basis:100%;font-size:10.5px;line-height:1.4;color:var(--gp-muted);opacity:.9}
+@container (max-width:270px){.gp-kbd,.gp-tab .gp-count{display:none}.gp-tab{padding-inline:4px}.gp-action{padding-inline:4px}}
+@container (max-width:230px){.gp-tabs{overflow-x:auto}.gp-tab{padding:6px 4px}.gp-header strong{letter-spacing:0}}`;
     function Browser(p) {
+      const canPickDirectory =
+        p.useRemoteAccess?.("directoryPicker/pick") ?? false;
       const { t, api } = p,
         list = p.useSessions((s) => s),
         ws = p.useWorkspaces((s) => s),
@@ -384,6 +879,7 @@ window.__ModuleLoader__.load({
           return clean(null);
         }
       });
+      const { fold = {}, showArchived = false, pinsOpen = true } = prefs;
       const [editor, setEditor] = React.useState(null);
       const [rename, setRename] = React.useState(null);
       const actionOrigin = React.useRef(null);
@@ -406,21 +902,20 @@ window.__ModuleLoader__.load({
         focusPending.current = true;
       }
       const [error, setError] = React.useState(""),
-        [showArchived, setShowArchived] = React.useState(false),
-        [fold, setFold] = React.useState({}),
         [menu, setMenu] = React.useState(null),
         [busy, setBusy] = React.useState(false),
         [over, setOver] = React.useState(null),
         [find, setFind] = React.useState(null),
         [hits, setHits] = React.useState(null),
         [archiveConfirm, setArchiveConfirm] = React.useState(null),
-        [pinsOpen, setPinsOpen] = React.useState(true),
         [reveal, setReveal] = React.useState(null),
         [flash, setFlash] = React.useState(null),
         // Local calendar day; the Recent section is rebuilt when it changes.
         [day, setDay] = React.useState(() => dayKey(Date.now()));
       const findInput = React.useRef(null),
         findTrigger = React.useRef(null),
+        findDialog = React.useRef(null),
+        findComposing = React.useRef(false),
         scrollBox = React.useRef(null),
         foldAnchor = React.useRef(null);
       // Collapsing removes rows, so keep the clicked header at the same
@@ -497,7 +992,10 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         // Runs again after a fold change has rendered the target row.
         if (!reveal || typeof document === "undefined") return;
-        const nodes = document.querySelectorAll("[data-session]");
+        const nodes =
+          scrollBox.current?.querySelectorAll(
+            ".gp-group:not(.gp-recent) .gp-row[data-session]",
+          ) ?? [];
         const node = Array.prototype.find.call(
           nodes,
           (el) => el.getAttribute("data-session") === reveal.id,
@@ -509,6 +1007,206 @@ window.__ModuleLoader__.load({
       }, [reveal, fold, showArchived]);
       const prefsRef = React.useRef(prefs);
       prefsRef.current = prefs;
+      const [selected, setSelected] = React.useState([]),
+        [batchConfirm, setBatchConfirm] = React.useState(null),
+        [report, setReport] = React.useState(null),
+        [panel, setPanel] = React.useState(null),
+        [preview, setPreview] = React.useState(null);
+      const anchor = React.useRef(null),
+        dragSource = React.useRef(null),
+        workspaceDrag = React.useRef(null),
+        menuKey = React.useRef(null),
+        previewTimer = React.useRef(null),
+        previewController = React.useRef(null);
+      function update(delta) {
+        save({ ...prefsRef.current, ...delta });
+      }
+      function setFold(next) {
+        update({
+          fold:
+            typeof next === "function"
+              ? next(prefsRef.current.fold || {})
+              : next,
+        });
+      }
+      const setShowArchived = (showArchived) => update({ showArchived }),
+        setPinsOpen = (pinsOpen) => update({ pinsOpen });
+      const disk = React.useRef({
+        revision: null,
+        pending: null,
+        writing: false,
+        failed: false,
+        initial: prefs,
+      });
+      const [syncError, setSyncError] = React.useState("");
+      async function flush() {
+        const d = disk.current;
+        if (!api.saveSettings || d.writing || d.revision === null || d.failed)
+          return;
+        d.writing = true;
+        try {
+          while (d.pending) {
+            const next = d.pending;
+            let stored;
+            try {
+              stored = await api.saveSettings(next, d.revision);
+            } catch (e) {
+              if (e.status !== 503) throw e;
+              await new Promise((resolve) => setTimeout(resolve, 160));
+              if (!mounted.current) return;
+              stored = await api.saveSettings(next, d.revision);
+            }
+            d.revision = stored.revision;
+            if (d.pending === next) d.pending = null;
+            if (mounted.current) setSyncError("");
+            if (!d.pending)
+              localStorage.setItem(
+                COMMITTED,
+                JSON.stringify({ revision: d.revision, settings: next }),
+              );
+          }
+        } catch (e) {
+          d.failed = e.status === 409;
+          if (mounted.current) setSyncError(t("unsaved") + " " + e.message);
+        } finally {
+          d.writing = false;
+        }
+      }
+      async function retrySettings(discard) {
+        const d = disk.current;
+        if (d.writing) return;
+        if (!discard && d.revision !== null) {
+          d.failed = false;
+          d.pending = prefsRef.current;
+          return flush();
+        }
+        if (d.pending && !window.confirm(t("discardChanges"))) return;
+        const before = prefsRef.current;
+        try {
+          const { settings, revision } = await api.readSettings();
+          if (
+            !mounted.current ||
+            before !== prefsRef.current ||
+            d.writing ||
+            typeof revision !== "string"
+          )
+            return;
+          d.revision = revision;
+          d.failed = false;
+          d.pending = null;
+          setSyncError("");
+          const next = clean(settings ?? before);
+          prefsRef.current = next;
+          setPrefs(next);
+          localStorage.setItem(KEY, JSON.stringify(next));
+          if (!settings) save(next);
+        } catch (e) {
+          if (mounted.current) setSyncError(t("unsaved") + " " + e.message);
+        }
+      }
+      React.useEffect(() => {
+        if (!api.readSettings) return;
+        let disposed = false;
+        api
+          .readSettings()
+          .then(({ settings, revision }) => {
+            if (disposed) return;
+            if (typeof revision !== "string")
+              throw Error("Settings API unavailable");
+            const d = disk.current;
+            d.revision ??= revision;
+            if (d.external) {
+              void flush();
+              return;
+            }
+            const remote = clean(settings);
+            // A new profile with the untouched default layout is not a migration
+            // source. Keep existing browser orders on the first real connection.
+            const defaults =
+              JSON.stringify(remote) === JSON.stringify(clean(null));
+            const next = defaults ? { ...d.initial } : remote;
+            if (d.pending) {
+              // Only replay edits made while the first read was in flight.
+              for (const [key, value] of Object.entries(d.pending)) {
+                if (JSON.stringify(value) === JSON.stringify(d.initial[key]))
+                  continue;
+                if (key === "orders" && !defaults) continue;
+                if (
+                  value &&
+                  typeof value === "object" &&
+                  !Array.isArray(value)
+                ) {
+                  const map = { ...next[key] };
+                  for (const name of new Set([
+                    ...Object.keys(d.initial[key] || {}),
+                    ...Object.keys(value),
+                  ])) {
+                    if (value[name] === d.initial[key]?.[name]) continue;
+                    if (Object.hasOwn(value, name)) map[name] = value[name];
+                    else delete map[name];
+                  }
+                  next[key] = map;
+                } else next[key] = value;
+              }
+            }
+            d.pending =
+              !settings ||
+              JSON.stringify(next) !== JSON.stringify(clean(settings))
+                ? next
+                : null;
+            if (JSON.stringify(prefsRef.current) !== JSON.stringify(next)) {
+              prefsRef.current = next;
+              setPrefs(next);
+            }
+            void flush();
+            localStorage.setItem(KEY, JSON.stringify(next));
+          })
+          .catch((e) => {
+            if (!disposed) setSyncError(t("syncError") + " " + e.message);
+          });
+        return () => {
+          disposed = true;
+        };
+      }, []);
+      async function importPrefs(file) {
+        if (!file) return;
+        try {
+          if (file.size > 262144) throw Error(t("invalidOrder"));
+          const data = JSON.parse(await file.text()),
+            next = data?.version === 1 ? data.settings : data;
+          if (
+            !next?.orders ||
+            !["manual", "recent", "hybrid"].includes(next.mode)
+          )
+            throw Error(t("invalidOrder"));
+          if (!window.confirm(t("importPrefs") + "?")) return;
+          const d = disk.current;
+          if (d.writing || d.pending || d.failed || d.revision === null)
+            throw Error(t("syncError"));
+          d.writing = true;
+          try {
+            const result = await api.saveSettings(next, d.revision);
+            d.revision = result.revision;
+            if (!d.pending && mounted.current) {
+              const saved = clean(result.settings);
+              prefsRef.current = saved;
+              setPrefs(saved);
+              localStorage.setItem(KEY, JSON.stringify(saved));
+              localStorage.setItem(
+                COMMITTED,
+                JSON.stringify({ revision: d.revision, settings: saved }),
+              );
+            }
+          } finally {
+            d.writing = false;
+            void flush();
+          }
+        } catch (err) {
+          setError(err.message);
+        } finally {
+          setPanel(null);
+        }
+      }
       const drag = React.useRef(null),
         lock = React.useRef(false),
         mounted = React.useRef(true);
@@ -527,9 +1225,25 @@ window.__ModuleLoader__.load({
       }, []);
       React.useEffect(() => {
         function sync(e) {
+          const d = disk.current;
+          if (e.key === COMMITTED && e.newValue && !d.writing && !d.pending) {
+            try {
+              const { revision, settings } = JSON.parse(e.newValue);
+              if (
+                typeof revision === "string" &&
+                JSON.stringify(clean(settings)) ===
+                  JSON.stringify(clean(prefsRef.current))
+              )
+                d.revision = revision;
+            } catch {
+              setError(t("invalidOrder"));
+            }
+          }
           if (e.key === KEY) {
             try {
+              if (d.writing || d.pending) return;
               const next = clean(JSON.parse(e.newValue));
+              d.external = true;
               prefsRef.current = next;
               setPrefs(next);
             } catch {
@@ -543,12 +1257,35 @@ window.__ModuleLoader__.load({
       function save(next) {
         if (!mounted.current) return;
         try {
-          localStorage.setItem(KEY, JSON.stringify(next));
           prefsRef.current = next;
           setPrefs(next);
+          disk.current.pending = next;
+          void flush();
+          localStorage.setItem(KEY, JSON.stringify(next));
         } catch (e) {
           setError(e.message);
         }
+      }
+      function addWorkspace() {
+        const manual = () =>
+          setEditor({
+            label: t("path"),
+            value: "",
+            submit: (path) => api.create(path),
+          });
+        if (!canPickDirectory || !api.pickDirectory) return manual();
+        return run(async () => {
+          let path;
+          try {
+            path = await api.pickDirectory();
+          } catch (error) {
+            if (mounted.current) manual();
+            throw error;
+          }
+          // Cancellation is not a request to enter a path manually.
+          if (mounted.current && typeof path === "string" && path.trim())
+            await api.create(path);
+        });
       }
       async function run(fn) {
         if (lock.current || ws.phase !== "ready" || ws.state === "loading")
@@ -633,18 +1370,149 @@ window.__ModuleLoader__.load({
       const active = list.ids.find(
         (id) => (byId[id]?.retainedBy?.mainView ?? 0) > 0,
       );
+      const shortcutLabel =
+        typeof navigator !== "undefined" &&
+        /Mac|iPhone|iPad|iPod/.test(
+          navigator.platform || navigator.userAgent || "",
+        )
+          ? "⌘F"
+          : "Ctrl F";
       const valid = (id) =>
         byId[id] &&
         byId[id].origin !== "subagent" &&
         (!byId[id].blank || id === active);
-      const title = (id) =>
-        byId[id]?.title || t(byId[id]?.blank ? "new" : "untitled");
+      const originalTitle = (id) =>
+        byId[id]?.title ||
+        byId[id]?.displayTitle ||
+        t(byId[id]?.blank ? "new" : "untitled");
+      const title = (id) => stripNumber(originalTitle(id));
+      const displayTitle = (id) =>
+        prefs.aliases?.[id] ||
+        title(id).replace(/^\[[^\]]+\]\s*/u, "") ||
+        title(id);
+      function project(id) {
+        const component = title(id).match(/^\[([^\]]+)\]/u)?.[1];
+        return (
+          prefs.sessionProjects?.[id] ||
+          prefs.projects?.[owner.get(id) || "ungrouped"] ||
+          shortName((owner.has(id) && label(id)) || component || label(id))
+        );
+      }
+      function editField(field, id, caption, initial = "") {
+        setEditor({
+          label: caption,
+          value: prefs[field]?.[id] || initial,
+          allowEmpty: true,
+          submit: (value) => {
+            const map = { ...prefsRef.current[field] };
+            if (value) map[id] = value;
+            else delete map[id];
+            update({ [field]: map });
+          },
+        });
+      }
+      function selectRow(e, id) {
+        if (busy || byId[id].blank) return;
+        if ((e?.shiftKey || e?.nativeEvent?.shiftKey) && anchor.current) {
+          const rows = Array.from(
+            scrollBox.current?.querySelectorAll(".gp-row[data-session]") || [],
+          );
+          const start = rows.indexOf(anchor.current),
+            end = rows.indexOf(e.currentTarget.closest(".gp-row"));
+          if (start >= 0 && end >= 0) {
+            setSelected([
+              ...new Set([
+                ...selected,
+                ...rows
+                  .slice(Math.min(start, end), Math.max(start, end) + 1)
+                  .map((n) => n.dataset.session)
+                  .filter((x) => valid(x) && !byId[x].blank),
+              ]),
+            ]);
+            return;
+          }
+        }
+        anchor.current = e?.currentTarget?.closest?.(".gp-row");
+        setSelected(
+          selected.includes(id)
+            ? selected.filter((x) => x !== id)
+            : [...selected, id],
+        );
+      }
+      function waitingFor(status) {
+        const pending = status?.pendingInteraction;
+        return pending
+          ? t(
+              {
+                approval: "approval",
+                question: "question",
+                "plan-review": "planReview",
+              }[pending.kind] || "waiting",
+            )
+          : "";
+      }
+      function batch(action, ids) {
+        return run(async () => {
+          const skipped = [];
+          let done = 0;
+          for (const id of new Set(ids)) {
+            if (!mounted.current) return;
+            try {
+              if (!valid(id) || byId[id].blank) throw Error(t("untitled"));
+              if (action === "archive" && waitingFor(statuses.get(id)))
+                throw Error(waitingFor(statuses.get(id)));
+              if (
+                action === "archive" &&
+                (statuses.get(id)?.running ?? byId[id].running)
+              )
+                throw Error(t("activityTurn"));
+              if (action === "restore" ? !archives.has(id) : archives.has(id))
+                throw Error(t(action === "restore" ? "restore" : "archived"));
+              if (
+                (action === "pin" && pins.has(id)) ||
+                (action === "unpin" && !pins.has(id))
+              )
+                throw Error(t(action === "pin" ? "pins" : "unpin"));
+              // Never retry a refusal with stopActivity, even after bulk confirmation.
+              await api[action](id);
+              done++;
+            } catch (e) {
+              const reason =
+                activeWork(e)
+                  ?.map((a) => t(activityLabels[a.kind] || "activityOther"))
+                  .join(", ") ||
+                e.message ||
+                String(e);
+              skipped.push(`${displayTitle(id)} · ${reason}`);
+            }
+          }
+          if (mounted.current) {
+            setSelected([]);
+            setReport({ done, skipped });
+          }
+        });
+      }
       const label = (id) =>
         groups.find((g) => g.workspaceId === owner.get(id))?.title ??
         t("ungrouped");
       const visible = (id) =>
         valid(id) && (rename?.id === id || showArchived || !archives.has(id));
       function ordered(ids, key) {
+        if (prefs.mode === "hybrid" && key !== "pins")
+          return reconcile(ids, prefs.orders[key]);
+        if (prefs.mode === "hybrid") {
+          const fixed =
+            key === "pins"
+              ? (prefs.locked || []).filter((id) => ids.includes(id))
+              : [];
+          return [
+            ...fixed,
+            ...recent(
+              ids.filter((id) => !fixed.includes(id)),
+              byId,
+            ),
+          ];
+        }
         return prefs.mode === "recent"
           ? recent(ids, byId)
           : key === "pins"
@@ -655,10 +1523,13 @@ window.__ModuleLoader__.load({
         ws.pinnedSessionIds.filter((id) => !archives.has(id)),
         "pins",
       );
-      // Sessions touched in the last RECENT_WORKDAYS working days stay in one recent bucket
-      // above the workspace groups, then fall back to their own workspace once
-      // that window passes. The list snapshot carries no creation time, so the
-      // update time is the durable signal available to the plugin.
+      // Recent is a shortcut, never a transfer out of the home workspace.
+      // Use calendar midnights (not 24-hour arithmetic) across DST boundaries.
+      const today = localDayStart(day),
+        yesterday = localDayStart(day),
+        windowStart = localDayStart(day);
+      yesterday.setDate(today.getDate() - 1);
+      windowStart.setDate(today.getDate() - (prefs.recentDays ?? 7) + 1);
       const recentIds = recent(
         list.ids.filter(
           (id) =>
@@ -667,26 +1538,53 @@ window.__ModuleLoader__.load({
             !pins.has(id) &&
             !archives.has(id) &&
             byId[id].updatedAt != null &&
-            withinRecentDays(byId[id].updatedAt, day),
+            (prefs.recentWorkdays
+              ? withinRecentDays(byId[id].updatedAt, day)
+              : byId[id].updatedAt >= windowStart.getTime()),
         ),
         byId,
       );
-      const recentSet = new Set(recentIds);
+      const workspaceIds = reconcile(
+        groups.map((g) => g.workspaceId),
+        prefs.workspaceOrder,
+      );
+      const workspaceById = new Map(groups.map((g) => [g.workspaceId, g]));
+      const workspacePinned = (id) =>
+        prefs.pinnedWorkspaces?.includes(id) ?? false;
+      workspaceIds.sort(
+        (a, b) => Number(workspacePinned(b)) - Number(workspacePinned(a)),
+      );
+      const workspaceGroups = [
+        ...workspaceIds
+          .filter((id) => !prefs.hiddenWorkspaces?.includes(id))
+          .map((id) => workspaceById.get(id)),
+        {
+          workspaceId: "ungrouped",
+          title: t("ungrouped"),
+          sessionIds: list.ids.filter((id) => !owner.has(id) && visible(id)),
+        },
+      ];
+      if (!workspaceGroups.at(-1).sessionIds.length) workspaceGroups.pop();
+      const allFolded = workspaceGroups.every((g) => fold[g.workspaceId]);
       function reorder(key, ids, id, before) {
         const currentPrefs = prefsRef.current;
-        const orders = { ...currentPrefs.orders };
-        if (currentPrefs.mode === "recent") {
-          orders.pins = recent(ws.pinnedSessionIds, byId);
-          for (const g of groups)
-            orders[g.workspaceId] = recent(g.sessionIds, byId);
-          orders.ungrouped = recent(
-            list.ids.filter((id) => !owner.has(id)),
-            byId,
-          );
+        if (key === "pins" && currentPrefs.mode === "hybrid") {
+          update({
+            locked: move(
+              reconcile(
+                [...(currentPrefs.locked || []), id],
+                currentPrefs.locked,
+              ),
+              id,
+              before,
+            ),
+          });
+          return;
         }
+        const orders = { ...currentPrefs.orders };
         save({
           ...currentPrefs,
-          mode: "manual",
+          mode: currentPrefs.mode === "hybrid" ? "hybrid" : "manual",
           orders: { ...orders, [key]: move(ids, id, before) },
         });
       }
@@ -694,10 +1592,7 @@ window.__ModuleLoader__.load({
         return valid(id) && !byId[id].blank && !archives.has(id);
       }
       function shownIds(key, ids) {
-        return ids.filter(
-          (id) =>
-            visible(id) && eligible(id) && (key === "pins" || !pins.has(id)),
-        );
+        return ids.filter((id) => visible(id) && eligible(id));
       }
       // Search: local title/Workspace matches plus Host conversation hits. The
       // Host keeps a substring index of every stored conversation (archived
@@ -723,6 +1618,101 @@ window.__ModuleLoader__.load({
           workspaces: "groupWorkspaces",
           content: "groupContent",
         };
+      // The advanced-search labels live with the palette instead of the shared
+      // sidebar dictionary: custom search copy stays in one place, and a host
+      // that renders no translator still falls back to the key the tests use.
+      const SEARCH_COPY = {
+          en: {
+            filter: "Filters",
+            filterActive: "{n} active",
+            filterProject: "Project",
+            filterWorkspace: "Workspace",
+            filterDate: "Updated",
+            dateAll: "Any time",
+            dateToday: "Today",
+            date7: "Last 7 days",
+            date30: "Last 30 days",
+            anyProject: "All projects",
+            anyWorkspace: "All workspaces",
+            filterPinned: "Pinned only",
+            filterArchivedOnly: "Archived only",
+            resetFilters: "Reset",
+            noFilterMatch: "No matches with these filters",
+            originalTitle: "Old title",
+            contextOpen: "Context",
+            contextOpenHint: "Show the matching message in context",
+            contextTitle: "Match context",
+            contextLoading: "Loading context…",
+            contextClose: "Close context",
+            contextCopy: "Copy",
+            contextCopied: "Copied",
+            contextCopyFailed: "Copy failed",
+            contextPrev: "Previous",
+            contextNext: "Next",
+            contextJump: "Open conversation",
+            contextJumpHint:
+              "Opening the conversation will not scroll to the original message: this host cannot locate one.",
+            contextUnsupported:
+              "Context preview is not available on this host; showing the snippet only.",
+            contextGone: "This conversation no longer exists.",
+            contextEmpty: "No matching message returned.",
+            contextPosition: "{i} / {n}",
+            contextMatches: "{n} matching messages",
+            roleUser: "You",
+            roleAssistant: "Assistant",
+            contextHint: "↑↓ matches · C copy · Enter open",
+          },
+          zh: {
+            filter: "筛选",
+            filterActive: "{n} 项",
+            filterProject: "项目",
+            filterWorkspace: "工作区",
+            filterDate: "更新时间",
+            dateAll: "不限时间",
+            dateToday: "今天",
+            date7: "近 7 天",
+            date30: "近 30 天",
+            anyProject: "全部项目",
+            anyWorkspace: "全部工作区",
+            filterPinned: "仅置顶",
+            filterArchivedOnly: "仅归档",
+            resetFilters: "重置",
+            noFilterMatch: "当前筛选条件下没有匹配",
+            originalTitle: "旧标题",
+            contextOpen: "上下文",
+            contextOpenHint: "查看命中消息的高亮上下文",
+            contextTitle: "命中上下文",
+            contextLoading: "正在读取上下文…",
+            contextClose: "关闭上下文",
+            contextCopy: "复制",
+            contextCopied: "已复制",
+            contextCopyFailed: "复制失败",
+            contextPrev: "上一条",
+            contextNext: "下一条",
+            contextJump: "打开会话",
+            contextJumpHint:
+              "打开会话不会自动定位到原文：当前宿主不支持消息定位。",
+            contextUnsupported: "当前宿主不支持上下文预览，仅显示命中片段。",
+            contextGone: "会话已不存在。",
+            contextEmpty: "没有返回命中消息。",
+            contextPosition: "{i} / {n}",
+            contextMatches: "{n} 条命中消息",
+            roleUser: "你",
+            roleAssistant: "助手",
+            contextHint: "↑↓ 切换命中 · C 复制 · Enter 打开",
+          },
+        },
+        SEARCH_DATE_RANGES = ["all", "today", "7d", "30d"];
+      function searchLang() {
+        const value = t("searchOpen");
+        if (value === en.searchOpen) return "en";
+        if (value === zh.searchOpen) return "zh";
+        return "key";
+      }
+      function st(key) {
+        const lang = searchLang();
+        return (lang === "key" ? null : SEARCH_COPY[lang]?.[key]) ?? key;
+      }
       function readSearchArchive() {
         try {
           return window.localStorage.getItem(SEARCH_ARCHIVE_KEY) !== "false";
@@ -749,17 +1739,46 @@ window.__ModuleLoader__.load({
       }
       const searchText = find === null ? "" : sanitizeQuery(find.query).trim();
       const limit = SEARCH_LIMIT;
-      const [searchArchive, setSearchArchive] =
-        React.useState(readSearchArchive);
+      const [searchArchive, setSearchArchive] = React.useState(() =>
+        typeof prefs.searchArchived === "boolean"
+          ? prefs.searchArchived
+          : readSearchArchive(),
+      );
       const [searchTick, setSearchTick] = React.useState(0);
       const [findTab, setFindTab] = React.useState("all");
+      // The palette opens simple: one field, the archived scope switch and a
+      // single "Filters" disclosure. The combination inside it stays local and
+      // only narrows the rows already returned by the Host.
+      const [searchFilters, setSearchFilters] = React.useState({
+        open: false,
+        project: "",
+        workspace: "",
+        date: "all",
+        pinned: false,
+        archived: false,
+      });
+      const [findContext, setFindContext] = React.useState(null);
+      const findContextRequest = React.useRef(null);
+      const searchFilterKey = [
+        searchFilters.project,
+        searchFilters.workspace,
+        searchFilters.date,
+        searchFilters.pinned ? "1" : "0",
+        searchFilters.archived ? "1" : "0",
+      ].join("\u0000");
+      React.useEffect(() => {
+        if (
+          typeof prefs.searchArchived === "boolean" &&
+          prefs.searchArchived !== searchArchive
+        )
+          setSearchArchive(prefs.searchArchived);
+      }, [prefs.searchArchived]);
       const searchTerms =
         searchText === ""
           ? []
           : Array.from(
               new Set(
-                searchText
-                  .toLowerCase()
+                normalizeSearch(searchText)
                   .split(/[\s\u3000]+/)
                   .filter(Boolean),
               ),
@@ -802,6 +1821,239 @@ window.__ModuleLoader__.load({
         if (cursor < text.length) runs.push(text.slice(cursor));
         return runs;
       }
+      // A row shows the alias when one exists; the stored conversation title
+      // (generated numeric prefix and bracketed project removed) stays
+      // available as the old title, and both stay searchable.
+      function storedOriginalTitle(id) {
+        const raw = byId[id]?.title;
+        return typeof raw === "string"
+          ? stripNumber(raw)
+              .replace(/^\[[^\]]+\]\s*/u, "")
+              .trim()
+          : "";
+      }
+      function hostOriginalTitle(item) {
+        const raw = typeof item?.title === "string" ? item.title : "";
+        return stripNumber(raw)
+          .replace(/^\[[^\]]+\]\s*/u, "")
+          .trim();
+      }
+      // The search row always hides the generated sequence number: an alias
+      // wins, then the stored title with its number/project prefix removed.
+      function searchStoredTitle(id) {
+        return (
+          prefs.aliases?.[id] || storedOriginalTitle(id) || displayTitle(id)
+        );
+      }
+      function searchStoredOriginalTitle(id) {
+        return prefs.aliases?.[id] ? storedOriginalTitle(id) : "";
+      }
+      function searchFilterCount(value = searchFilters) {
+        return (
+          (value.project ? 1 : 0) +
+          (value.workspace ? 1 : 0) +
+          (value.date !== "all" ? 1 : 0) +
+          (value.pinned ? 1 : 0) +
+          (value.archived ? 1 : 0)
+        );
+      }
+      function searchDateCutoff(key) {
+        if (key === "all") return 0;
+        const start = new Date();
+        start.setHours(0, 0, 0, 0);
+        if (key === "today") return start.getTime();
+        start.setDate(start.getDate() - (key === "7d" ? 6 : 29));
+        return start.getTime();
+      }
+      // Filters run on the merged local + Host rows, after the Host has already
+      // ranked and capped its own matches; counts are recomputed from what
+      // remains so the tabs never advertise rows the filters removed.
+      function passesSearchFilters(entry) {
+        if (searchFilters.project && entry.project !== searchFilters.project)
+          return false;
+        if (
+          searchFilters.workspace &&
+          entry.workspaceKey !== searchFilters.workspace
+        )
+          return false;
+        if (
+          searchFilters.date !== "all" &&
+          !(entry.updatedAt >= searchDateCutoff(searchFilters.date))
+        )
+          return false;
+        if (searchFilters.pinned && !entry.pinned) return false;
+        if (searchFilters.archived && !entry.archived) return false;
+        return true;
+      }
+      // When anything narrows the result set (an advanced filter, or excluding
+      // archived conversations), the Host must apply it before its own cap so a
+      // matching session outside the first page is not lost. `null` means "no
+      // narrowing" and keeps the plain GET search; `[]` is a real answer and
+      // must never fall back to searching everything.
+      function qualifiedSearchIds() {
+        if (searchFilterCount() === 0 && searchArchive) return null;
+        return list.ids.filter((id) => {
+          if (!valid(id) || byId[id]?.blank) return false;
+          const archived = archives.has(id);
+          if (searchFilters.archived) {
+            if (!archived) return false;
+          } else if (!searchArchive && archived) return false;
+          return passesSearchFilters({
+            project: project(id),
+            workspaceKey: owner.get(id) ?? "ungrouped",
+            updatedAt: byId[id]?.updatedAt ?? 0,
+            pinned: pins.has(id),
+            archived,
+          });
+        });
+      }
+      function closeFindContext() {
+        findContextRequest.current?.abort?.();
+        findContextRequest.current = null;
+        setFindContext(null);
+      }
+      // `offset` is the zero-based ordinal of a matching message, not a
+      // character or row offset. The Host answers with a window of messages and
+      // the index of the match inside that window.
+      function requestContext(id, query, offset = 0, titleText = "") {
+        if (!id || !query) return;
+        // A Host-only row still shows its own title in the context header.
+        const label =
+          titleText ||
+          (findContext && findContext.id === id ? findContext.title : "");
+        findContextRequest.current?.abort?.();
+        const controller = new AbortController();
+        findContextRequest.current = controller;
+        setFindContext({
+          id,
+          query,
+          offset,
+          title: label || displayTitle(id),
+          status: "loading",
+          messages: [],
+          index: -1,
+          total: 0,
+          seq: null,
+          error: "",
+          copy: "",
+        });
+        api
+          .context(id, query, offset, controller.signal)
+          .then((payload) => {
+            if (controller.signal.aborted || !mounted.current) return;
+            const messages = (
+              Array.isArray(payload?.messages) ? payload.messages : []
+            )
+              .filter((message) => message && typeof message.text === "string")
+              .map((message, index) => ({
+                key: String(message.seq ?? index),
+                seq: Number(message.seq) || 0,
+                role: message.role === "assistant" ? "assistant" : "user",
+                text: message.text,
+                match: Boolean(message.match),
+              }));
+            const rawIndex = Number.isInteger(payload?.index)
+              ? payload.index
+              : messages.findIndex((message) => message.match);
+            const index =
+              rawIndex >= 0 && rawIndex < messages.length ? rawIndex : -1;
+            const total = Math.max(
+              Number(payload?.total) || 0,
+              messages.filter((message) => message.match).length,
+              index + 1,
+            );
+            setFindContext({
+              id,
+              query,
+              offset,
+              title: label || displayTitle(id),
+              total,
+              status: "ready",
+              messages,
+              index,
+              seq: payload?.seq ?? (index >= 0 ? messages[index].seq : null),
+              error: "",
+              copy: "",
+            });
+          })
+          .catch((reason) => {
+            if (controller.signal.aborted || !mounted.current) return;
+            const code =
+              reason?.code === "gone"
+                ? "gone"
+                : reason?.code === "unsupported"
+                  ? "unsupported"
+                  : "error";
+            setFindContext({
+              id,
+              query,
+              offset,
+              title: label || displayTitle(id),
+              status: code,
+              messages: [],
+              index: -1,
+              total: 0,
+              seq: null,
+              error: String(reason?.message || reason),
+              copy: "",
+            });
+          });
+      }
+      function legacyCopyText(text) {
+        if (typeof document === "undefined" || !document.body) return false;
+        const field = document.createElement("textarea");
+        field.value = text;
+        field.setAttribute("readonly", "");
+        field.style.cssText = "position:fixed;top:0;left:0;opacity:0";
+        document.body.append(field);
+        field.select();
+        try {
+          return document.execCommand("copy");
+        } catch {
+          return false;
+        } finally {
+          field.remove();
+        }
+      }
+      async function copyFindContext() {
+        const current = findContext;
+        if (!current || current.messages.length === 0) return;
+        const text =
+          current.messages[current.index]?.text ||
+          current.messages.find((message) => message.match)?.text ||
+          current.messages.map((message) => message.text).join("\n\n");
+        if (!text) return;
+        let copied = false;
+        try {
+          await navigator.clipboard.writeText(text);
+          copied = true;
+        } catch {
+          copied = legacyCopyText(text);
+        }
+        if (!mounted.current) return;
+        setFindContext((value) =>
+          value && value.id === current.id
+            ? { ...value, copy: copied ? "ok" : "fail" }
+            : value,
+        );
+        setTimeout(() => {
+          if (mounted.current)
+            setFindContext((value) =>
+              value && value.id === current.id && value.copy
+                ? { ...value, copy: "" }
+                : value,
+            );
+        }, 2000);
+      }
+      function jumpFindContext() {
+        const current = findContext;
+        if (!current) return;
+        closeFind();
+        api.open(current.id);
+      }
+      React.useEffect(() => {
+        if (findContext && findContext.query !== searchText) closeFindContext();
+      }, [searchText, findContext]);
       React.useEffect(() => {
         if (searchText === "") {
           setHits(null);
@@ -822,7 +2074,7 @@ window.__ModuleLoader__.load({
         }));
         const timer = setTimeout(() => {
           api
-            .searchContent(searchText, controller.signal)
+            .searchContent(searchText, controller.signal, qualifiedSearchIds())
             .then((result) => {
               if (cancelled) return;
               const indexing =
@@ -855,7 +2107,14 @@ window.__ModuleLoader__.load({
           clearTimeout(timer);
           controller.abort();
         };
-      }, [searchText, find !== null, api, searchTick]);
+      }, [
+        searchText,
+        find !== null,
+        api,
+        searchTick,
+        searchArchive,
+        searchFilterKey,
+      ]);
       // The first pass over stored conversations takes seconds; poll so results
       // fill in without making the user retype.
       React.useEffect(() => {
@@ -864,89 +2123,268 @@ window.__ModuleLoader__.load({
         return () => clearTimeout(timer);
       }, [hits, searchText]);
       React.useEffect(() => {
+        if (find === null) return;
+        const node = findDialog.current;
+        if (!node) return;
+        // Native modal: the browser makes the rest of the page inert, keeps
+        // focus inside, and returns focus to the trigger when it closes.
+        if (typeof node.showModal === "function" && !node.open)
+          node.showModal();
+        return () => {
+          try {
+            node.close?.();
+          } catch {}
+        };
+      }, [find !== null]);
+      React.useEffect(() => {
         if (find !== null) findInput.current?.focus?.();
       }, [find !== null]);
+      React.useEffect(() => {
+        if (find === null || typeof document === "undefined") return;
+        const node = document.querySelector?.(
+          "#gp-find-results [data-active=true]",
+        );
+        node?.scrollIntoView?.({ block: "nearest" });
+      }, [find?.active, findTab, searchText]);
+      // Keep the matched message (not just the window start) in view whenever a
+      // context window or match index changes.
+      React.useEffect(() => {
+        if (
+          !findContext ||
+          findContext.status !== "ready" ||
+          typeof document === "undefined"
+        )
+          return;
+        const node = document.querySelector?.(
+          '#gp-find-context [aria-current="true"]',
+        );
+        node?.scrollIntoView?.({ block: "nearest" });
+      }, [findContext]);
+      // Every field that can match owns its own category, while "All" keeps one
+      // row per conversation and labels it by the strongest field: a title
+      // match first, then a message match, then a workspace-name match. This
+      // keeps a title+body hit visible in both of its tabs without showing it
+      // twice in "All", where the message snippet is preserved. Message hits
+      // deliberately stack before workspace-only hits so a content match is
+      // never pushed out by a workspace whose name happens to contain the term.
       function searchRows() {
-        if (searchText === "") return { total: 0, rows: [] };
-        const q = searchText.toLowerCase();
-        const inScope = (id) => searchArchive || !archives.has(id);
-        const include = (id) => valid(id) && !byId[id].blank && inScope(id);
-        // The Host index also knows conversations this list never loaded, so
-        // keep each hit for its title, path and snippet.
-        const snippetOf = new Map(),
-          extra = new Map();
+        if (searchText === "") {
+          const empty = [];
+          return {
+            total: 0,
+            counts: { all: 0, sessions: 0, workspaces: 0, content: 0 },
+            all: empty,
+            titleRows: empty,
+            workspaceRows: empty,
+            bodyRows: empty,
+          };
+        }
+        const terms = searchTerms,
+          // "Archived only" is itself a request to look inside the archive, so
+          // it overrides the broader "include archived" scope switch.
+          inScope = (id) =>
+            searchArchive || searchFilters.archived || !archives.has(id),
+          include = (id) => valid(id) && !byId[id].blank && inScope(id);
         const content =
           hits &&
           hits.query === searchText &&
           (hits.status === "ready" || hits.status === "building")
             ? hits.items
             : [];
-        for (const item of content) {
-          if (!item || typeof item.sessionId !== "string") continue;
-          if (!snippetOf.has(item.sessionId))
-            snippetOf.set(item.sessionId, item.snippet || "");
-          if (!extra.has(item.sessionId)) extra.set(item.sessionId, item);
-        }
-        // Rows stay in fixed category order (chats, workspaces, content) so the
-        // "All" tab reads as sections and each tab is a contiguous slice.
-        const rows = [],
-          seen = new Set(),
-          row = (id, group, snippet) => ({
-            id,
-            group,
-            title: byId[id] ? title(id) : extra.get(id)?.title || t("untitled"),
-            workspace: byId[id] ? label(id) : shortPath(extra.get(id)?.cwd),
-            archived: archives.has(id),
-            snippet,
-          });
-        for (const id of recent(
-          list.ids.filter(
-            (id) => include(id) && title(id).toLowerCase().includes(q),
-          ),
-          byId,
-        )) {
-          seen.add(id);
-          rows.push(row(id, "sessions", snippetOf.get(id) || ""));
-        }
-        for (const id of recent(
-          list.ids.filter(
-            (id) =>
-              !seen.has(id) &&
-              include(id) &&
-              label(id).toLowerCase().includes(q),
-          ),
-          byId,
-        )) {
-          seen.add(id);
-          rows.push(row(id, "workspaces", snippetOf.get(id) || ""));
-        }
-        for (const item of extra.values()) {
+        const entries = new Map(),
+          ensure = (id) => {
+            if (!entries.has(id))
+              entries.set(id, {
+                id,
+                order: Infinity,
+                snippet: "",
+                titleHit: false,
+                bodyHit: false,
+                workspaceHit: false,
+                updatedAt: 0,
+                title: "",
+                orig: "",
+                workspace: "",
+                workspaceKey: "",
+                project: "",
+                pinned: false,
+                archived: false,
+                hostTitle: "",
+                hostCwd: "",
+              });
+            return entries.get(id);
+          };
+        // A Host hit keeps list order: the Host already ranks message matches,
+        // and a session outside this list has no local row of its own.
+        content.forEach((item, index) => {
+          if (!item || typeof item.sessionId !== "string") return;
           const id = item.sessionId;
-          if (seen.has(id)) continue;
           if (byId[id]) {
-            if (!include(id)) continue;
-          } else if (!searchArchive && archives.has(id)) continue;
-          seen.add(id);
-          rows.push(row(id, "content", snippetOf.get(id) || ""));
+            if (!include(id)) return;
+          } else if (!searchArchive && archives.has(id)) return;
+          const entry = ensure(id),
+            flags = searchMatchFlags(item);
+          entry.order = Math.min(entry.order, index);
+          entry.snippet = entry.snippet || item.snippet || "";
+          entry.titleHit = entry.titleHit || flags.title;
+          entry.bodyHit = entry.bodyHit || flags.body;
+          entry.hostTitle = item.title || entry.hostTitle;
+          entry.hostCwd = item.cwd || entry.hostCwd;
+          const updated = Number(item.updatedAt);
+          if (Number.isFinite(updated) && updated > entry.updatedAt)
+            entry.updatedAt = updated;
+          if (byId[id]) {
+            const current = searchStoredTitle(id),
+              oldHost = hostOriginalTitle(item);
+            entry.title = current;
+            entry.orig =
+              searchStoredOriginalTitle(id) ||
+              (oldHost && oldHost !== current ? oldHost : "");
+            entry.workspaceKey = owner.get(id) ?? "ungrouped";
+            entry.workspace = label(id);
+            entry.project = project(id);
+            entry.pinned = pins.has(id);
+            entry.archived = archives.has(id);
+          } else {
+            // A Host hit outside this list still has to answer the project,
+            // workspace and date filters; its cwd and update time are the only
+            // durable signals available.
+            const path = shortPath(item.cwd || "");
+            entry.title = hostOriginalTitle(item) || t("untitled");
+            entry.orig = "";
+            entry.workspaceKey = item.cwd ? `cwd:${item.cwd}` : "unknown";
+            entry.workspace = path || t("ungrouped");
+            entry.project = shortName(path || t("ungrouped"));
+            entry.pinned = false;
+            entry.archived = archives.has(id);
+          }
+        });
+        // Loaded sessions match their title and workspace name without waiting
+        // for the Host answer, so typing stays useful while the index builds.
+        for (const id of list.ids) {
+          if (!include(id)) continue;
+          const entry = ensure(id);
+          entry.title = searchStoredTitle(id);
+          // Keep a stale Host title discovered above: it is the old original
+          // title this row should still expose.
+          entry.orig = entry.orig || searchStoredOriginalTitle(id);
+          entry.workspaceKey = owner.get(id) ?? "ungrouped";
+          entry.workspace = label(id);
+          entry.project = project(id);
+          entry.pinned = pins.has(id);
+          entry.archived = archives.has(id);
+          entry.updatedAt = byId[id]?.updatedAt ?? entry.updatedAt;
+          const rawTitle = byId[id]?.title;
+          if (
+            includesAllTerms(entry.title, terms) ||
+            includesAllTerms(entry.orig, terms) ||
+            includesAllTerms(prefs.aliases?.[id] || "", terms) ||
+            (typeof rawTitle === "string" &&
+              includesAllTerms(stripNumber(rawTitle), terms))
+          )
+            entry.titleHit = true;
+          if (includesAllTerms(entry.workspace, terms))
+            entry.workspaceHit = true;
+          if (includesAllTerms(entry.project, terms)) entry.workspaceHit = true;
         }
-        return { total: rows.length, rows };
+        const titleRows = [],
+          bodyRows = [],
+          workspaceRows = [],
+          all = [];
+        for (const entry of entries.values()) {
+          if (!entry.titleHit && !entry.bodyHit && !entry.workspaceHit)
+            continue;
+          if (!entry.title) {
+            entry.title =
+              hostOriginalTitle({ title: entry.hostTitle }) || t("untitled");
+            entry.workspace =
+              entry.workspace || shortPath(entry.hostCwd) || t("ungrouped");
+            entry.archived = archives.has(entry.id);
+          }
+          if (!passesSearchFilters(entry)) continue;
+          const row = {
+            ...entry,
+            score: titleRelevance(entry.title, terms, searchText),
+            snippet: entry.bodyHit ? entry.snippet : "",
+          };
+          if (entry.titleHit) titleRows.push(row);
+          if (entry.bodyHit) bodyRows.push(row);
+          if (entry.workspaceHit) workspaceRows.push(row);
+          all.push({
+            ...row,
+            group: entry.titleHit
+              ? "sessions"
+              : entry.bodyHit
+                ? "content"
+                : "workspaces",
+          });
+        }
+        const rank = { sessions: 0, content: 1, workspaces: 2 };
+        titleRows.sort(
+          (a, b) =>
+            b.score - a.score ||
+            b.updatedAt - a.updatedAt ||
+            a.id.localeCompare(b.id),
+        );
+        bodyRows.sort(
+          (a, b) =>
+            a.order - b.order ||
+            b.updatedAt - a.updatedAt ||
+            a.id.localeCompare(b.id),
+        );
+        workspaceRows.sort(
+          (a, b) =>
+            b.updatedAt - a.updatedAt ||
+            a.title.localeCompare(b.title) ||
+            a.id.localeCompare(b.id),
+        );
+        all.sort(
+          (a, b) =>
+            rank[a.group] - rank[b.group] ||
+            (a.group === "sessions"
+              ? b.score - a.score ||
+                b.updatedAt - a.updatedAt ||
+                a.id.localeCompare(b.id)
+              : a.group === "content"
+                ? a.order - b.order ||
+                  b.updatedAt - a.updatedAt ||
+                  a.id.localeCompare(b.id)
+                : b.updatedAt - a.updatedAt ||
+                  a.title.localeCompare(b.title) ||
+                  a.id.localeCompare(b.id)),
+        );
+        return {
+          total: all.length,
+          counts: {
+            all: all.length,
+            sessions: titleRows.length,
+            workspaces: workspaceRows.length,
+            content: bodyRows.length,
+          },
+          all,
+          titleRows,
+          workspaceRows,
+          bodyRows,
+        };
       }
       // One view of the results for both the list and the keyboard: counts per
       // tab, the rows of the selected tab, and the slice actually rendered.
       function searchView() {
-        const all = searchRows(),
-          counts = {
-            all: all.rows.length,
-            sessions: 0,
-            workspaces: 0,
-            content: 0,
-          };
-        for (const row of all.rows) counts[row.group] += 1;
+        const built = searchRows();
         const rows =
-          findTab === "all"
-            ? all.rows
-            : all.rows.filter((row) => row.group === findTab);
-        return { all, counts, rows, shown: rows.slice(0, limit) };
+          findTab === "sessions"
+            ? built.titleRows
+            : findTab === "workspaces"
+              ? built.workspaceRows
+              : findTab === "content"
+                ? built.bodyRows
+                : built.all;
+        return {
+          all: { total: built.total, rows: built.all },
+          counts: built.counts,
+          rows,
+          shown: rows.slice(0, limit),
+        };
       }
       function shortPath(path) {
         if (typeof path !== "string") return "";
@@ -961,25 +2399,31 @@ window.__ModuleLoader__.load({
         }
         if (lock.current || busy || rename) return;
         setMenu(null);
+        closeFindContext();
+        setSearchFilters((value) => ({ ...value, open: false }));
         setFindTab("all");
         setFind({ query: "", active: 0 });
       }
       function closeFind() {
+        closeFindContext();
         setFind(null);
         setHits(null);
         setFindTab("all");
         findTrigger.current?.focus?.();
       }
       function openResult(id) {
+        closeFindContext();
         setFind(null);
         setHits(null);
         api.open(id);
       }
       function locateCurrent() {
         if (!active) return;
-        const key = pins.has(active)
-          ? "pins"
-          : (owner.get(active) ?? "ungrouped");
+        const key = owner.get(active) ?? "ungrouped";
+        if (prefs.hiddenWorkspaces?.includes(key))
+          update({
+            hiddenWorkspaces: prefs.hiddenWorkspaces.filter((x) => x !== key),
+          });
         if (fold[key]) {
           const next = { ...fold };
           delete next[key];
@@ -1012,13 +2456,32 @@ window.__ModuleLoader__.load({
         };
       }, []);
       function findKeys(e) {
+        if (
+          e.isComposing ||
+          e.nativeEvent?.isComposing ||
+          e.keyCode === 229 ||
+          findComposing.current
+        )
+          return;
+        const target = e.target,
+          tag = String(target?.tagName || "").toLowerCase(),
+          insideTabs = Boolean(
+            target?.closest?.('[role="tablist"],[role="tab"]'),
+          ),
+          checkbox = tag === "input" && target?.type === "checkbox",
+          // Tabs, the archive checkbox, the clear button and the result rows
+          // own their Enter key. Only the search field and the results region
+          // fall through to the palette's open-the-active-row behavior.
+          control =
+            tag === "button" ||
+            tag === "a" ||
+            tag === "summary" ||
+            checkbox ||
+            insideTabs;
         const { shown: rows } = searchView(),
           active = find === null ? 0 : find.active;
-        if (e.key === "Escape") {
-          e.preventDefault();
-          e.stopPropagation?.();
-          closeFind();
-        } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          if (insideTabs || checkbox) return;
           e.preventDefault();
           const delta = e.key === "ArrowDown" ? 1 : -1;
           setFind(
@@ -1032,35 +2495,11 @@ window.__ModuleLoader__.load({
               },
           );
         } else if (e.key === "Enter") {
+          if (control) return;
           const row = rows[Math.min(active, Math.max(0, rows.length - 1))];
           if (row) {
             e.preventDefault();
             openResult(row.id);
-          }
-        } else if (
-          e.key === "Tab" &&
-          typeof document !== "undefined" &&
-          e.currentTarget
-        ) {
-          const focusable = [
-            ...e.currentTarget.querySelectorAll(
-              "button:not(:disabled), input:not(:disabled)",
-            ),
-          ];
-          const first = focusable[0],
-            last = focusable[focusable.length - 1];
-          if (!first) return;
-          if (first === last) {
-            e.preventDefault();
-            first.focus();
-            return;
-          }
-          if (e.shiftKey && document.activeElement === first) {
-            e.preventDefault();
-            last.focus();
-          } else if (!e.shiftKey && document.activeElement === last) {
-            e.preventDefault();
-            first.focus();
           }
         }
       }
@@ -1086,7 +2525,7 @@ window.__ModuleLoader__.load({
           before = edge === "before" ? rowId : shown[shown.indexOf(rowId) + 1];
         }
         if (before === id) return null;
-        const sameSection = key === "pins" ? pins.has(id) : !pins.has(id);
+        const sameSection = dragSource.current === key;
         if (
           sameSection &&
           move(shown, id, before).every((x, i) => x === shown[i])
@@ -1130,7 +2569,12 @@ window.__ModuleLoader__.load({
         run(async () => {
           const startingPrefs = prefsRef.current;
           if (key === "pins" && !pins.has(id)) await api.pin(id);
-          else if (key !== "pins" && pins.has(id)) await api.unpin(id);
+          else if (
+            key !== "pins" &&
+            dragSource.current === "pins" &&
+            pins.has(id)
+          )
+            await api.unpin(id);
           if (prefsRef.current !== startingPrefs) {
             if (mounted.current) setError(t("orderChanged"));
             return;
@@ -1172,12 +2616,88 @@ window.__ModuleLoader__.load({
           items[next]?.focus();
         }
       }
+      function ago(value) {
+        const time = Number(value);
+        if (!Number.isFinite(time) || time <= 0) return "";
+        const diff = Date.now() - time;
+        if (diff < 60_000) return t("timeJustNow");
+        const minutes = Math.floor(diff / 60_000);
+        if (minutes < 60)
+          return t("timeMinutes").replace("{n}", String(minutes));
+        const hours = Math.floor(minutes / 60);
+        if (hours < 24) return t("timeHours").replace("{n}", String(hours));
+        const days = Math.floor(hours / 24);
+        if (days < 30) return t("timeDays").replace("{n}", String(days));
+        const date = new Date(time),
+          month = String(date.getMonth() + 1).padStart(2, "0"),
+          day = String(date.getDate()).padStart(2, "0");
+        return `${date.getFullYear()}-${month}-${day}`;
+      }
+      function hidePreview() {
+        clearTimeout(previewTimer.current);
+        previewController.current?.abort();
+        setPreview(null);
+      }
+      React.useEffect(
+        () => () => {
+          clearTimeout(previewTimer.current);
+          previewController.current?.abort();
+        },
+        [],
+      );
+      function showPreview(node, id, key) {
+        hidePreview();
+        if (
+          prefs.previews === false ||
+          menu ||
+          rename ||
+          drag.current ||
+          byId[id].blank
+        )
+          return;
+        previewTimer.current = setTimeout(async () => {
+          if (!node.isConnected) return;
+          const box = node.getBoundingClientRect(),
+            controller = new AbortController();
+          previewController.current = controller;
+          const base = {
+            id,
+            key,
+            left: Math.max(
+              4,
+              Math.min(box.right + 10, window.innerWidth - 350),
+            ),
+            top: Math.max(4, Math.min(box.top, window.innerHeight - 270)),
+          };
+          setPreview(base);
+          try {
+            const detail = await api.preview(id, controller.signal);
+            if (!controller.signal.aborted)
+              setPreview({
+                ...base,
+                user: detail.user,
+                assistant: detail.assistant,
+              });
+          } catch {
+            /* Older hosts still show local title and time. */
+          }
+        }, 400);
+      }
       function row(id, key, ids, fixed = false) {
         if (!visible(id)) return null;
         const archived = archives.has(id),
           status = statuses.get(id),
-          running = status?.running ?? byId[id].running,
+          waiting = !archived && !byId[id].blank && waitingFor(status),
+          running = !waiting && (status?.running ?? byId[id].running),
+          failed =
+            !waiting &&
+            !running &&
+            !archived &&
+            !byId[id].blank &&
+            status?.completionFailed === true,
           completed =
+            !waiting &&
+            !failed &&
             !running &&
             !archived &&
             !byId[id].blank &&
@@ -1190,6 +2710,7 @@ window.__ModuleLoader__.load({
             {
               className: "gp-row",
               "data-session": id,
+              "data-checked": selected.includes(id),
               "data-selected": id === active,
               "data-running": running ? "true" : undefined,
               "data-flash": flash === id ? "true" : undefined,
@@ -1211,6 +2732,8 @@ window.__ModuleLoader__.load({
                   return;
                 e.preventDefault();
                 e.stopPropagation();
+                hidePreview();
+                menuKey.current = key;
                 openMenu(
                   id,
                   e.currentTarget.querySelector(".gp-title:not([disabled])") ||
@@ -1230,6 +2753,8 @@ window.__ModuleLoader__.load({
                   e.preventDefault();
                   return;
                 }
+                hidePreview();
+                dragSource.current = key;
                 drag.current = id;
                 e.dataTransfer.setData("text/plain", id);
                 e.dataTransfer.effectAllowed = "move";
@@ -1242,7 +2767,30 @@ window.__ModuleLoader__.load({
               onDragLeave: fixed ? undefined : leave,
               onDrop: fixed ? undefined : (e) => drop(e, key, ids, id),
             },
-            rename?.id === id
+            selected.length > 0 &&
+              !byId[id].blank &&
+              h("input", {
+                type: "checkbox",
+                disabled: busy,
+                "aria-label": t("select") + " " + displayTitle(id),
+                checked: selected.includes(id),
+                onChange: (e) => selectRow(e, id),
+              }),
+            !byId[id].blank &&
+              !(rename?.id === id && rename.key === key) &&
+              h(
+                "span",
+                {
+                  className: "gp-project",
+                  style: {
+                    "--gp-tint":
+                      prefs.colors?.[project(id)] || tint(project(id)),
+                  },
+                  title: label(id),
+                },
+                project(id),
+              ),
+            rename?.id === id && rename.key === key
               ? h(
                   "form",
                   {
@@ -1293,7 +2841,8 @@ window.__ModuleLoader__.load({
                     onCompositionEnd: () => {
                       composing.current = false;
                     },
-                    onChange: (e) => setRename({ id, value: e.target.value }),
+                    onChange: (e) =>
+                      setRename({ id, key, value: e.target.value }),
                   }),
                   h(
                     "button",
@@ -1321,12 +2870,46 @@ window.__ModuleLoader__.load({
                   "button",
                   {
                     className: "gp-title",
-                    disabled: archived,
-                    title: title(id),
-                    onClick: () => api.open(id),
+                    "aria-disabled": archived && !selected.length,
+                    "aria-label": displayTitle(id),
+                    "aria-describedby":
+                      preview?.id === id && preview.key === key
+                        ? "gp-preview"
+                        : undefined,
+                    onMouseEnter: (e) => showPreview(e.currentTarget, id, key),
+                    onMouseLeave: hidePreview,
+                    onFocus: (e) => {
+                      if (e.currentTarget.matches(":focus-visible"))
+                        showPreview(e.currentTarget, id, key);
+                    },
+                    onBlur: hidePreview,
+                    onClick: (e) => {
+                      hidePreview();
+                      if (
+                        !byId[id].blank &&
+                        (selected.length ||
+                          e?.metaKey ||
+                          e?.ctrlKey ||
+                          e?.shiftKey)
+                      )
+                        return selectRow(e, id);
+                      if (!archived) api.open(id);
+                    },
                   },
-                  title(id),
+                  displayTitle(id),
                 ),
+            (waiting || failed) &&
+              h(
+                "span",
+                {
+                  className: "gp-state",
+                  role: "img",
+                  "aria-label": waiting || t("failed"),
+                  title: waiting || t("failed"),
+                  "data-failure": failed,
+                },
+                failed ? "!" : "?",
+              ),
             completed &&
               h("span", {
                 className: "gp-completed",
@@ -1379,6 +2962,7 @@ window.__ModuleLoader__.load({
               ),
           ),
           menu === id &&
+            menuKey.current === key &&
             h(
               "div",
               {
@@ -1404,6 +2988,12 @@ window.__ModuleLoader__.load({
                 "fork",
                 archived ? "restore" : "archive",
                 ...(fixed ? [] : ["up", "down"]),
+                "alias",
+                "project",
+                "select",
+                ...(pins.has(id)
+                  ? [prefs.locked?.includes(id) ? "unlock" : "lock"]
+                  : []),
               ].map((action) =>
                 h(
                   "button",
@@ -1417,15 +3007,31 @@ window.__ModuleLoader__.load({
                       if (action === "rename") {
                         composing.current = false;
                         setError("");
-                        setRename({ id, value: title(id) });
+                        setRename({ id, key, value: originalTitle(id) });
                         return;
                       }
+                      if (action === "alias" || action === "project")
+                        return editField(
+                          action === "alias" ? "aliases" : "sessionProjects",
+                          id,
+                          t(action),
+                        );
+                      if (action === "select")
+                        return selectRow(
+                          { currentTarget: actionOrigin.current },
+                          id,
+                        );
+                      if (action === "lock" || action === "unlock")
+                        return update({
+                          mode: "hybrid",
+                          locked:
+                            action === "lock"
+                              ? [...(prefs.locked || []), id]
+                              : (prefs.locked || []).filter((x) => x !== id),
+                        });
                       run(async () => {
                         if (action === "up" || action === "down") {
-                          const visibleIds = ids.filter(
-                            (x) =>
-                              visible(x) && (key === "pins" || !pins.has(x)),
-                          );
+                          const visibleIds = ids.filter((x) => visible(x));
                           const i = visibleIds.indexOf(id);
                           reorder(
                             key,
@@ -1446,6 +3052,377 @@ window.__ModuleLoader__.load({
             ),
         );
       }
+      function arrangeWorkspaces(id, target, after = false) {
+        if (
+          !workspaceById.has(id) ||
+          !workspaceById.has(target) ||
+          workspacePinned(id) !== workspacePinned(target)
+        )
+          return;
+        const before = after
+          ? workspaceIds[workspaceIds.indexOf(target) + 1]
+          : target;
+        update({ workspaceOrder: move(workspaceIds, id, before) });
+      }
+      function foldWorkspaces(except) {
+        const next = { ...fold };
+        for (const g of workspaceGroups)
+          next[g.workspaceId] = except !== true && g.workspaceId !== except;
+        setFold(next);
+      }
+      function bucket(name, caption, items, key) {
+        if (!items.length) return null;
+        return h(
+          "section",
+          { key: name },
+          h(
+            "button",
+            {
+              className: "gp-bucket",
+              disabled: Boolean(rename),
+              "aria-expanded": !fold[name],
+              onClick: () => setFold({ ...fold, [name]: !fold[name] }),
+            },
+            fold[name] ? "▸" : "▾",
+            caption,
+            h("span", { className: "gp-count" }, items.length),
+          ),
+          !fold[name] &&
+            items.map((id) =>
+              row(id, key, key === "pins" ? pinIds : items, key === "recent"),
+            ),
+        );
+      }
+      function pinList() {
+        const visiblePins = pinIds.filter(visible);
+        if (!visiblePins.length)
+          return h("div", { className: "gp-note gp-empty" }, t("empty"));
+        if (!prefs.view || prefs.view === "flat")
+          return visiblePins.map((id) => row(id, "pins", pinIds));
+        const buckets = new Map();
+        for (const id of visiblePins) {
+          const name =
+            prefs.view === "project"
+              ? project(id)
+              : prefs.memberships?.[id] || t("ungroup");
+          if (!buckets.has(name)) buckets.set(name, []);
+          buckets.get(name).push(id);
+        }
+        return Array.from(buckets, ([name, items]) =>
+          bucket(prefs.view + ":" + name, name, items, "pins"),
+        );
+      }
+      function recentList() {
+        const sections = { today: [], yesterday: [], older: [] };
+        for (const id of recentIds) {
+          const ts = byId[id].updatedAt;
+          sections[
+            ts >= today ? "today" : ts >= yesterday ? "yesterday" : "older"
+          ].push(id);
+        }
+        return Object.entries(sections).map(([name, items]) =>
+          bucket("bucket:" + name, t(name), items, "recent"),
+        );
+      }
+      function dialog(caption, close, ...children) {
+        return h(
+          "dialog",
+          {
+            className: "gp-settings",
+            "aria-label": caption,
+            ref: (node) => {
+              if (node && !node.open) node.showModal();
+            },
+            onCancel: (e) => {
+              e.preventDefault();
+              close();
+            },
+          },
+          h(
+            "header",
+            null,
+            h("strong", null, caption),
+            h("button", { "aria-label": t("cancel"), onClick: close }, "×"),
+          ),
+          ...children,
+        );
+      }
+      function assignGroup(name) {
+        if (
+          name.length > 64 ||
+          ["constructor", "prototype", "__proto__"].includes(name)
+        )
+          throw Error(t("invalidOrder"));
+        const memberships = { ...prefs.memberships };
+        for (const id of selected) {
+          if (name) memberships[id] = name;
+          else delete memberships[id];
+        }
+        update({
+          memberships,
+          groups: name
+            ? [...new Set([...(prefs.groups || []), name])]
+            : prefs.groups || [],
+        });
+        setSelected([]);
+      }
+      function bulkBar() {
+        return h(
+          "div",
+          { className: "gp-bulk", role: "group", "aria-label": t("select") },
+          h("strong", null, selected.length),
+          ...["pin", "unpin", "archive", "restore"].map((action) =>
+            h(
+              "button",
+              {
+                key: action,
+                disabled: busy,
+                onClick: () =>
+                  action === "archive"
+                    ? setBatchConfirm([...selected])
+                    : batch(action, selected),
+              },
+              t(action),
+            ),
+          ),
+          h(
+            "select",
+            {
+              "aria-label": t("group"),
+              value: "",
+              disabled: busy,
+              onChange: (e) => {
+                const value = e.target.value;
+                if (value === "new")
+                  setEditor({
+                    label: t("newGroup"),
+                    value: "",
+                    submit: assignGroup,
+                  });
+                else assignGroup(value === "clear" ? "" : value.slice(2));
+              },
+            },
+            h("option", { value: "", disabled: true }, t("group")),
+            h("option", { value: "new" }, t("newGroup")),
+            h("option", { value: "clear" }, t("ungroup")),
+            ...(prefs.groups || []).map((name) =>
+              h("option", { key: name, value: "g:" + name }, name),
+            ),
+          ),
+          h(
+            "button",
+            { disabled: busy, onClick: () => setSelected([]) },
+            t("cancel"),
+          ),
+        );
+      }
+      function settingsPanel() {
+        function renameGroup(oldName, name) {
+          if (oldName === name) return;
+          if (
+            name.length > 64 ||
+            ["constructor", "prototype", "__proto__"].includes(name)
+          )
+            throw Error(t("invalidOrder"));
+          const memberships = { ...prefsRef.current.memberships };
+          for (const [id, current] of Object.entries(memberships))
+            if (current === oldName) {
+              if (name) memberships[id] = name;
+              else delete memberships[id];
+            }
+          const groups = [
+            ...new Set(
+              (prefsRef.current.groups || [])
+                .filter((x) => x !== oldName)
+                .concat(name ? [name] : []),
+            ),
+          ];
+          const nextFold = { ...prefsRef.current.fold };
+          if (name && nextFold["custom:" + oldName])
+            nextFold["custom:" + name] = true;
+          delete nextFold["custom:" + oldName];
+          update({ groups, memberships, fold: nextFold });
+        }
+        const toggle = (field, id) => {
+          const items = prefs[field] || [];
+          update({
+            [field]: items.includes(id)
+              ? items.filter((x) => x !== id)
+              : [...items, id],
+          });
+        };
+        const action = (label, onClick, disabled = false) =>
+          h("button", { onClick, disabled }, label);
+        const orderedGroups = workspaceIds.map((id) => workspaceById.get(id));
+        const colorNames = [
+          ...new Set([
+            ...list.ids.filter(valid).map(project),
+            ...Object.values(prefs.projects || {}),
+          ]),
+        ];
+        return dialog(
+          t("settings"),
+          () => setPanel(null),
+          h(
+            "label",
+            null,
+            t("recentSessions"),
+            h(
+              "select",
+              {
+                value: prefs.recentWorkdays
+                  ? "work"
+                  : String(prefs.recentDays || 7),
+                onChange: (e) =>
+                  update({
+                    recentWorkdays: e.target.value === "work",
+                    recentDays:
+                      e.target.value === "work" ? 3 : Number(e.target.value),
+                  }),
+              },
+              ...[1, "work", 7, 14, 30].map((n) =>
+                h(
+                  "option",
+                  { key: n, value: n },
+                  n === "work"
+                    ? t("workdays")
+                    : t("days").replace("{n}", String(n)),
+                ),
+              ),
+            ),
+          ),
+          h(
+            "label",
+            null,
+            h("input", {
+              type: "checkbox",
+              checked: prefs.previews !== false,
+              onChange: (e) => update({ previews: e.target.checked }),
+            }),
+            t("preview"),
+          ),
+          action(
+            t("onlyCurrent"),
+            () => {
+              const id = owner.get(active) || "ungrouped";
+              if (prefs.hiddenWorkspaces?.includes(id))
+                toggle("hiddenWorkspaces", id);
+              foldWorkspaces(id);
+              setPanel(null);
+            },
+            !active,
+          ),
+          h("h3", null, t("workspaces")),
+          ...orderedGroups.map(({ workspaceId: id, title: name }, i) =>
+            h(
+              "section",
+              { key: id },
+              h("span", null, name),
+              h("input", {
+                "aria-label": t("project") + " " + name,
+                placeholder: shortName(name),
+                maxLength: 24,
+                defaultValue: prefs.projects?.[id] || "",
+                onBlur: (e) => {
+                  const value = e.target.value.trim(),
+                    projects = { ...prefsRef.current.projects };
+                  if (value) projects[id] = value;
+                  else delete projects[id];
+                  update({ projects });
+                },
+              }),
+              action(
+                "↑",
+                () => arrangeWorkspaces(id, workspaceIds[i - 1]),
+                !i ||
+                  workspacePinned(id) !== workspacePinned(workspaceIds[i - 1]),
+              ),
+              action(
+                "↓",
+                () => arrangeWorkspaces(id, workspaceIds[i + 1], true),
+                i === workspaceIds.length - 1 ||
+                  workspacePinned(id) !== workspacePinned(workspaceIds[i + 1]),
+              ),
+              action(workspacePinned(id) ? t("unlock") : t("lock"), () =>
+                toggle("pinnedWorkspaces", id),
+              ),
+              action(
+                prefs.hiddenWorkspaces?.includes(id) ? t("restore") : t("hide"),
+                () => toggle("hiddenWorkspaces", id),
+              ),
+            ),
+          ),
+          h("h3", null, t("project")),
+          ...colorNames.map((name) =>
+            h(
+              "label",
+              { key: name },
+              h("span", null, name),
+              h("input", {
+                type: "color",
+                value: prefs.colors?.[name] || tint(name),
+                onChange: (e) =>
+                  update({
+                    colors: { ...prefs.colors, [name]: e.target.value },
+                  }),
+              }),
+            ),
+          ),
+          h("h3", null, t("custom")),
+          action(t("newGroup"), () => {
+            setPanel(null);
+            setEditor({
+              label: t("newGroup"),
+              value: "",
+              submit: (name) => renameGroup("", name),
+            });
+          }),
+          ...(prefs.groups || []).map((name) =>
+            h(
+              "section",
+              { key: "custom:" + name },
+              h("span", null, name),
+              action(t("rename"), () => {
+                setPanel(null);
+                setEditor({
+                  label: t("group"),
+                  value: name,
+                  submit: (value) => renameGroup(name, value),
+                });
+              }),
+              action(t("ungroup"), () => {
+                if (window.confirm(`${name} → ${t("ungroup")}?`))
+                  renameGroup(name, "");
+              }),
+            ),
+          ),
+          h(
+            "footer",
+            null,
+            action(t("exportPrefs"), () => {
+              const a = document.createElement("a");
+              a.href = URL.createObjectURL(
+                new Blob([JSON.stringify(prefs, null, 2)], {
+                  type: "application/json",
+                }),
+              );
+              a.download = "global-pins-settings.json";
+              a.click();
+              setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+            }),
+            h(
+              "label",
+              null,
+              t("importPrefs"),
+              h("input", {
+                type: "file",
+                accept: ".json",
+                onChange: (e) => importPrefs(e.target.files?.[0]),
+              }),
+            ),
+          ),
+        );
+      }
       if (!p.wide)
         return h(
           "button",
@@ -1457,8 +3434,26 @@ window.__ModuleLoader__.load({
         {
           className: "gp",
           ref: scrollBox,
+          onScroll: hidePreview,
           "aria-label": t("pins"),
           onKeyDown: (e) => {
+            if (
+              e.key === "Escape" &&
+              !e.isComposing &&
+              !e.nativeEvent?.isComposing
+            ) {
+              hidePreview();
+              if (
+                !find &&
+                !rename &&
+                !menu &&
+                !panel &&
+                !editor &&
+                !batchConfirm &&
+                !busy
+              )
+                setSelected([]);
+            }
             if (
               rename &&
               e.key === "Escape" &&
@@ -1477,19 +3472,105 @@ window.__ModuleLoader__.load({
           null,
           css +
             `
-.gp-row-wrap{position:relative}.gp-row-menu{position:absolute;right:0;top:100%;z-index:20;min-width:150px;display:flex;flex-direction:column;background:var(--dsw-specific-menu,#303136f0);background-color:var(--dsw-specific-menu,#303136f0);backdrop-filter:blur(18px) saturate(1.5);-webkit-backdrop-filter:blur(18px) saturate(1.5);border:1px solid var(--dsw-alias-border-l2);border-radius:10px;box-shadow:0 12px 32px rgba(0,0,0,.35)}.gp-row-menu button{text-align:left}.gp-actions button{color:var(--dsw-alias-label-tertiary)}.gp-actions button:hover{color:var(--dsw-alias-label-primary)}
-.gp-rename{display:flex;align-items:center;flex:1;min-width:0}.gp-rename input{min-width:0;width:100%;flex:1}.gp-actions{display:flex;align-items:center;justify-content:flex-end;flex:none;min-width:48px}.gp-row-actions{display:inline-flex;align-items:center}.gp-actions button{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;padding:0}.gp-actions svg{flex:none;display:block}.gp-spin{display:none;align-items:center;justify-content:center;width:24px;height:24px;color:var(--dsw-alias-label-tertiary)}.gp-row[data-running=true] .gp-spin{display:inline-flex}.gp-row[data-running=true] .gp-row-actions{display:none}.gp-row[data-running=true]:hover .gp-spin,.gp-row[data-running=true]:focus-within .gp-spin{display:none}.gp-row[data-running=true]:hover .gp-row-actions,.gp-row[data-running=true]:focus-within .gp-row-actions{display:inline-flex}.gp-spin svg{animation:gp-spin-frame 1s linear infinite}@keyframes gp-spin-frame{to{transform:rotate(360deg)}}@media (prefers-reduced-motion:reduce){.gp-spin svg{animation:none}}
-.gp-completed{width:6px;height:6px;flex:none;border-radius:50%;margin:0 5px;background:var(--dsw-alias-state-success-primary)}
-.gp-row,.gp-drop,.gp-group{position:relative}
-.gp [data-drop]::before{content:"";position:absolute;left:8px;right:8px;height:2px;background:var(--dsw-alias-brand-primary);z-index:2;pointer-events:none}
-.gp [data-drop]::after{content:"";position:absolute;left:5px;width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-brand-primary);z-index:2;pointer-events:none}
-.gp [data-drop="before"]::before{top:-1px}.gp [data-drop="before"]::after{top:-3px}
-.gp [data-drop="after"]::before,.gp [data-drop="end"]::before{bottom:-1px}
-.gp [data-drop="after"]::after,.gp [data-drop="end"]::after{bottom:-3px}
-.gp{font-size:13px}.gp-header strong{font-size:11px;font-weight:600;letter-spacing:.05em;text-transform:none;color:var(--dsw-alias-label-secondary)}.gp-row{min-height:32px}.gp-header{background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l2);border-radius:8px;padding:3px 8px}.gp-header+.gp-row{margin-top:2px}.gp-group+.gp-group,.gp-pins+.gp-group{margin-top:14px}.gp-pins{display:flex;flex-direction:column}.gp-group{margin-top:8px;padding-top:0}.gp-recent{margin-top:8px}.gp-header{margin:8px 0 4px;padding:3px 8px}.gp-toolbar{background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l2);border-radius:8px;padding:3px 6px}.gp-toolbar strong{font-size:12px}.gp-locate{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0}.gp-locate:disabled{opacity:.4;cursor:default}.gp-row[data-flash=true]{animation:gp-flash 1.4s ease-out}@keyframes gp-flash{0%,55%{background:var(--dsw-alias-bg-layer-3)}100%{background:transparent}}@media (prefers-reduced-motion:reduce){.gp-row[data-flash=true]{animation:none}}
-.gp-confirm{width:min(460px,100%);max-height:none}.gp-confirm-list{margin:0;padding:0 14px;list-style:none;display:flex;flex-direction:column;gap:6px}.gp-confirm-items{margin:4px 0 0;padding-left:16px;list-style:disc;font-size:12px;color:var(--dsw-alias-label-secondary)}.gp-confirm-actions{display:flex;justify-content:flex-end;gap:8px;padding:10px 12px 12px;border-top:1px solid var(--dsw-alias-border-l1)}.gp-confirm-actions button{border:1px solid var(--dsw-alias-border-l1);border-radius:8px;padding:6px 14px}.gp-confirm-go{font-weight:600;border-color:currentColor}
+.gp-row-wrap{position:relative}
+.gp-row-menu{position:absolute;right:0;top:100%;z-index:20;min-width:150px;display:flex;flex-direction:column;background:var(--dsw-alias-bg-overlay);backdrop-filter:blur(18px) saturate(1.5);-webkit-backdrop-filter:blur(18px) saturate(1.5);border:1px solid var(--dsw-alias-border-l2);border-radius:10px;box-shadow:0 12px 32px rgba(0,0,0,.35)}
+.gp-row-menu button{text-align:left}
+.gp-confirm{width:min(460px,100%);max-height:none}
+.gp-confirm-list{margin:0;padding:0 14px;list-style:none;display:flex;flex-direction:column;gap:6px}
+.gp-confirm-items{margin:4px 0 0;padding-left:16px;list-style:disc;font-size:12px;color:var(--dsw-alias-label-secondary)}
+.gp-confirm-actions{display:flex;justify-content:flex-end;gap:8px;padding:10px 12px 12px;border-top:1px solid var(--dsw-alias-border-l1)}
+.gp-confirm-actions button{border:1px solid var(--dsw-alias-border-l1);border-radius:8px;padding:6px 14px}
+.gp-confirm-go{font-weight:600;border-color:currentColor}
 `,
         ),
+        preview &&
+          h(
+            "aside",
+            {
+              id: "gp-preview",
+              className: "gp-preview",
+              role: "tooltip",
+              popover: "manual",
+              ref: (node) => {
+                if (node?.showPopover && !node.matches(":popover-open"))
+                  node.showPopover();
+              },
+              style: { left: preview.left, top: preview.top },
+            },
+            h("strong", null, title(preview.id)),
+            h(
+              "small",
+              null,
+              [label(preview.id), ago(byId[preview.id]?.updatedAt)]
+                .filter(Boolean)
+                .join(" · "),
+            ),
+            preview.user && h("p", null, preview.user),
+            preview.assistant && h("p", null, "AI · ", preview.assistant),
+          ),
+        panel && settingsPanel(),
+        batchConfirm &&
+          dialog(
+            t("archive"),
+            () => setBatchConfirm(null),
+            h("p", null, t("batchArchive")),
+            h(
+              "ul",
+              null,
+              ...batchConfirm.map((id) =>
+                h("li", { key: id }, displayTitle(id)),
+              ),
+            ),
+            h(
+              "footer",
+              null,
+              h(
+                "button",
+                { autoFocus: true, onClick: () => setBatchConfirm(null) },
+                t("cancel"),
+              ),
+              h(
+                "button",
+                {
+                  className: "gp-batch-go",
+                  onClick: () => {
+                    setBatchConfirm(null);
+                    return batch("archive", batchConfirm);
+                  },
+                },
+                t("archive"),
+              ),
+            ),
+          ),
+        report &&
+          dialog(
+            t("done") + " " + report.done,
+            () => setReport(null),
+            report.skipped.length > 0 && h("strong", null, t("skipped")),
+            h(
+              "ul",
+              null,
+              ...report.skipped.map((s, i) => h("li", { key: i }, s)),
+            ),
+          ),
+        syncError &&
+          h(
+            "div",
+            { className: "gp-error", role: "alert" },
+            syncError,
+            h(
+              "button",
+              { onClick: () => retrySettings(false) },
+              t("retrySave"),
+            ),
+            h(
+              "button",
+              { onClick: () => retrySettings(true) },
+              t("reloadSettings"),
+            ),
+            h("button", { onClick: () => setPanel("settings") }, t("settings")),
+          ),
+        selected.length > 0 && bulkBar(),
         editor &&
           h(
             "form",
@@ -1498,7 +3579,7 @@ window.__ModuleLoader__.load({
               onSubmit: (e) => {
                 e.preventDefault();
                 const value = editor.value.trim();
-                if (value)
+                if (value || editor.allowEmpty)
                   run(async () => {
                     await editor.submit(value);
                     if (mounted.current) setEditor(null);
@@ -1515,13 +3596,22 @@ window.__ModuleLoader__.load({
               h("input", {
                 autoFocus: true,
                 value: editor.value,
+                maxLength:
+                  editor.label === t("alias")
+                    ? 512
+                    : editor.label === t("project")
+                      ? 24
+                      : 64,
                 onChange: (e) =>
                   setEditor({ ...editor, value: e.target.value }),
               }),
             ),
             h(
               "button",
-              { type: "submit", disabled: busy || !editor.value.trim() },
+              {
+                type: "submit",
+                disabled: busy || (!editor.allowEmpty && !editor.value.trim()),
+              },
               t("save"),
             ),
             h(
@@ -1536,18 +3626,25 @@ window.__ModuleLoader__.load({
           ),
         h(
           "div",
-          { className: "gp-header" },
-          h("button", { onClick: () => api.start() }, "+ " + t("new")),
+          { className: "gp-header gp-actions-row" },
           h(
             "button",
             {
-              disabled: busy,
-              onClick: () =>
-                setEditor({
-                  label: t("path"),
-                  value: "",
-                  submit: (path) => api.create(path),
-                }),
+              className: "gp-action gp-action-primary",
+              onClick: () => api.start(),
+            },
+            "+ " + t("new"),
+          ),
+          h(
+            "button",
+            {
+              className: "gp-action",
+              disabled:
+                busy ||
+                Boolean(editor) ||
+                ws.phase !== "ready" ||
+                ws.state === "loading",
+              onClick: addWorkspace,
             },
             "+ " + t("add"),
           ),
@@ -1586,25 +3683,60 @@ window.__ModuleLoader__.load({
             "div",
             { className: "gp-tabs", role: "tablist" },
             [
-              ["pins", t("pins")],
-              ["recent", t("recentSessions")],
-            ].map(([id, label]) =>
+              ["pins", t("pins"), pinIds.filter(visible).length],
+              ["recent", t("recentSessions"), recentIds.length],
+            ].map(([id, label, count]) =>
               h(
                 "button",
                 {
                   key: id,
                   type: "button",
                   role: "tab",
+                  id: "gp-tab-" + id,
+                  tabIndex: prefs.tab === id ? 0 : -1,
+                  "aria-controls":
+                    pinsOpen && prefs.tab === id ? "gp-content" : undefined,
+                  onKeyDown: (e) => {
+                    if (
+                      !["ArrowRight", "ArrowLeft", "Home", "End"].includes(
+                        e.key,
+                      )
+                    )
+                      return;
+                    e.preventDefault();
+                    const next =
+                      e.key === "Home"
+                        ? "pins"
+                        : e.key === "End"
+                          ? "recent"
+                          : id === "pins"
+                            ? "recent"
+                            : "pins";
+                    const target = e.currentTarget.parentElement.querySelector(
+                      `[data-tab="${next}"]`,
+                    );
+                    target.focus();
+                    target.click();
+                  },
                   "data-tab": id,
                   className: "gp-tab",
                   "aria-selected": prefs.tab === id,
                   title: label,
                   onClick: () => {
+                    if (prefsRef.current.tab !== id) {
+                      setSelected([]);
+                      anchor.current = null;
+                    }
                     if (prefsRef.current.tab !== id)
                       save({ ...prefsRef.current, tab: id });
                   },
                 },
                 label,
+                h(
+                  "span",
+                  { className: "gp-count", "aria-hidden": "true" },
+                  String(count),
+                ),
               ),
             ),
           ),
@@ -1619,6 +3751,12 @@ window.__ModuleLoader__.load({
               onClick: openFind,
             },
             searchIcon(),
+            h("span", { className: "gp-search-label" }, t("searchEntry")),
+            h(
+              "kbd",
+              { className: "gp-kbd", "aria-hidden": "true" },
+              shortcutLabel,
+            ),
           ),
           h(
             "button",
@@ -1666,7 +3804,7 @@ window.__ModuleLoader__.load({
                 role: "group",
                 "aria-label": t("sort"),
               },
-              ...["manual", "recent"].map((mode) =>
+              ...["manual", "recent", "hybrid"].map((mode) =>
                 h(
                   "button",
                   {
@@ -1679,17 +3817,7 @@ window.__ModuleLoader__.load({
                       popup.open = false;
                       popup.querySelector("summary").focus();
                       if (mode === prefs.mode) return;
-                      const orders = {};
-                      if (mode === "manual") {
-                        orders.pins = pinIds;
-                        for (const g of groups)
-                          orders[g.workspaceId] = recent(g.sessionIds, byId);
-                        orders.ungrouped = recent(
-                          list.ids.filter((id) => !owner.has(id)),
-                          byId,
-                        );
-                      }
-                      save({ ...prefsRef.current, mode, orders });
+                      update({ mode });
                     },
                   },
                   t(mode),
@@ -1700,6 +3828,30 @@ window.__ModuleLoader__.load({
                   ),
                 ),
               ),
+              ...["flat", "project", "custom"].map((view) =>
+                h(
+                  "button",
+                  {
+                    key: view,
+                    "aria-pressed": (prefs.view || "flat") === view,
+                    onClick: (e) => {
+                      e.currentTarget.closest("details").open = false;
+                      update({ view });
+                    },
+                  },
+                  t(view),
+                ),
+              ),
+              h(
+                "button",
+                {
+                  onClick: (e) => {
+                    e.currentTarget.closest("details").open = false;
+                    setPanel("settings");
+                  },
+                },
+                t("settings"),
+              ),
             ),
           ),
         ),
@@ -1709,18 +3861,15 @@ window.__ModuleLoader__.load({
             "div",
             {
               className: "gp-drop",
+              id: "gp-content",
+              role: "tabpanel",
+              "aria-labelledby": "gp-tab-pins",
               "data-drop": indicator("pins", pinIds),
               onDragOver: (e) => hover(e, "pins", pinIds),
               onDragLeave: leave,
               onDrop: (e) => drop(e, "pins", pinIds),
             },
-            h(
-              "div",
-              { className: "gp-pins" },
-              pinIds.some(visible)
-                ? pinIds.map((id) => row(id, "pins", pinIds))
-                : h("div", { className: "gp-note" }, t("empty")),
-            ),
+            h("div", { className: "gp-pins" }, pinList()),
           ),
         pinsOpen &&
           prefs.tab === "recent" &&
@@ -1728,31 +3877,39 @@ window.__ModuleLoader__.load({
             "section",
             {
               className: "gp-group gp-recent",
+              id: "gp-content",
+              role: "tabpanel",
+              "aria-labelledby": "gp-tab-recent",
               "aria-label": t("recentSessions"),
             },
             recentIds.length > 0
-              ? recentIds.map((id) => row(id, "recent", recentIds, true))
-              : h("div", { className: "gp-note" }, t("emptyRecent")),
+              ? recentList()
+              : h("div", { className: "gp-note gp-empty" }, t("emptyWindow")),
           ),
         h(
           "div",
-          { className: "gp-header" },
+          { className: "gp-header gp-section" },
           h("strong", null, t("workspaces")),
+          h(
+            "span",
+            { className: "gp-count", "aria-hidden": "true" },
+            String(groups.length),
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              className: "gp-fold-all",
+              disabled: Boolean(rename),
+              onClick: (e) =>
+                toggleFold(e?.currentTarget, () => foldWorkspaces(allFolded)),
+            },
+            t(allFolded ? "expandAll" : "collapseAll"),
+          ),
         ),
-        ...[
-          ...groups,
-          {
-            workspaceId: "ungrouped",
-            title: t("ungrouped"),
-            sessionIds: list.ids.filter((id) => !owner.has(id)),
-          },
-        ].map((g) => {
+        ...workspaceGroups.map((g) => {
           const ids = ordered(g.sessionIds, g.workspaceId),
-            shown = partition(
-              ids,
-              ws.pinnedSessionIds,
-              ws.archivedSessionIds,
-            ).ordinary.filter((id) => !recentSet.has(id));
+            shown = ids.filter(visible);
           return h(
             "section",
             {
@@ -1765,24 +3922,65 @@ window.__ModuleLoader__.load({
             },
             h(
               "div",
-              { className: "gp-header" },
+              {
+                className: "gp-header",
+                draggable: g.workspaceId !== "ungrouped" && !rename && !busy,
+                onDragStart: (e) => {
+                  workspaceDrag.current = g.workspaceId;
+                  e.dataTransfer.setData("text/plain", g.workspaceId);
+                  e.stopPropagation();
+                },
+                onDragEnd: () => {
+                  workspaceDrag.current = null;
+                },
+                onDragOver: (e) => {
+                  if (workspaceDrag.current) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                  }
+                },
+                onDrop: (e) => {
+                  if (workspaceDrag.current) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const box = e.currentTarget.getBoundingClientRect();
+                    arrangeWorkspaces(
+                      workspaceDrag.current,
+                      g.workspaceId,
+                      e.clientY >= box.top + box.height / 2,
+                    );
+                    workspaceDrag.current = null;
+                  }
+                },
+              },
               h(
                 "button",
                 {
-                  className: "gp-fold",
+                  type: "button",
+                  className: "gp-workspace-toggle",
+                  title: g.title,
                   disabled: Boolean(rename),
                   "aria-expanded": !fold[g.workspaceId],
                   onClick: (e) =>
                     toggleFold(e?.currentTarget, () =>
-                      setFold({
-                        ...fold,
-                        [g.workspaceId]: !fold[g.workspaceId],
-                      }),
+                      setFold((current) => ({
+                        ...current,
+                        [g.workspaceId]: !current[g.workspaceId],
+                      })),
                     ),
                 },
-                fold[g.workspaceId] ? "▸" : "▾",
+                h(
+                  "span",
+                  { className: "gp-chevron", "aria-hidden": "true" },
+                  fold[g.workspaceId] ? "▸" : "▾",
+                ),
+                h("strong", null, g.title),
+                h(
+                  "span",
+                  { className: "gp-count", "aria-hidden": "true" },
+                  String(shown.length),
+                ),
               ),
-              h("strong", null, g.title),
               g.workspaceId !== "ungrouped" &&
                 h(
                   "button",
@@ -1811,7 +4009,7 @@ window.__ModuleLoader__.load({
         }),
         h(
           "label",
-          { className: "gp-note" },
+          { className: "gp-note gp-archive-toggle" },
           h("input", {
             type: "checkbox",
             checked: showArchived,
@@ -1821,9 +4019,17 @@ window.__ModuleLoader__.load({
         ),
         find !== null &&
           h(
-            "div",
+            "dialog",
             {
+              ref: findDialog,
               className: "gp-find",
+              "aria-label": t("searchOpen"),
+              closedby: "any",
+              onKeyDown: findKeys,
+              onCancel: (e) => {
+                e.preventDefault?.();
+                closeFind();
+              },
               onMouseDown: (e) => {
                 if (e.target === e.currentTarget) closeFind();
               },
@@ -1832,6 +4038,22 @@ window.__ModuleLoader__.load({
               const { all, counts, rows, shown } = searchView(),
                 total = rows.length,
                 active = Math.min(find.active, Math.max(0, shown.length - 1));
+              const filterCount = searchFilterCount(),
+                projectOptions = Array.from(
+                  new Set(
+                    list.ids
+                      .filter((id) => valid(id) && !byId[id]?.blank)
+                      .map((id) => project(id)),
+                  ),
+                ).sort((a, b) => a.localeCompare(b)),
+                workspaceOptions = workspaceGroups.map((group) => ({
+                  key: group.workspaceId,
+                  title: group.title,
+                })),
+                applyFilter = (patch) => {
+                  setSearchFilters((value) => ({ ...value, ...patch }));
+                  setFind((value) => (value ? { ...value, active: 0 } : value));
+                };
               const pending =
                 searchText !== "" &&
                 (!hits ||
@@ -1863,59 +4085,437 @@ window.__ModuleLoader__.load({
                     : building
                       ? indexedText
                       : ready && shown.length === 0
-                        ? all.rows.length > 0
-                          ? t("emptyTab")
-                          : t("noMatches")
+                        ? filterCount > 0
+                          ? st("noFilterMatch")
+                          : all.rows.length > 0
+                            ? t("emptyTab")
+                            : t("noMatches")
                         : "";
+              const empty = searchText === "",
+                matchKey = (row) =>
+                  row.titleHit && row.bodyHit
+                    ? "matchBoth"
+                    : row.bodyHit
+                      ? "matchBody"
+                      : row.titleHit
+                        ? "matchTitle"
+                        : "matchWorkspace",
+                groupCount = (group) =>
+                  all.rows.filter((row) => row.group === group).length;
               return h(
                 "div",
                 {
                   className: "gp-find-panel",
-                  role: "dialog",
-                  "aria-modal": "true",
-                  "aria-label": t("searchOpen"),
-                  onKeyDown: findKeys,
                 },
                 h(
                   "div",
                   { className: "gp-find-head" },
+                  h(
+                    "span",
+                    { className: "gp-find-icon", "aria-hidden": "true" },
+                    searchIcon(),
+                  ),
                   h("input", {
                     ref: findInput,
                     className: "gp-find-input",
                     type: "search",
+                    role: "combobox",
                     value: find.query,
                     placeholder: t("searchPlaceholder"),
                     "aria-label": t("searchPlaceholder"),
                     "aria-controls": "gp-find-results",
+                    "aria-expanded": true,
+                    "aria-autocomplete": "list",
+                    "aria-activedescendant":
+                      shown.length > 0
+                        ? `gp-find-option-${Math.min(active, shown.length - 1)}`
+                        : undefined,
+                    autoComplete: "off",
+                    spellCheck: false,
+                    enterKeyHint: "go",
+                    onCompositionStart: () => {
+                      findComposing.current = true;
+                    },
+                    onCompositionEnd: () => {
+                      findComposing.current = false;
+                    },
                     onChange: (e) =>
                       setFind({ ...find, query: e.target.value, active: 0 }),
                   }),
+                  searchText !== ""
+                    ? h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "gp-find-clear",
+                          title: t("clearSearch"),
+                          "aria-label": t("clearSearch"),
+                          onClick: () => {
+                            findInput.current?.focus?.();
+                            setFind({ ...find, query: "", active: 0 });
+                          },
+                        },
+                        "×",
+                      )
+                    : null,
                   h(
-                    "label",
-                    {
-                      className: "gp-find-archive",
-                      title: t("searchArchivedHint"),
-                    },
-                    h("input", {
-                      type: "checkbox",
-                      checked: searchArchive,
-                      onChange: (e) => {
-                        const next = e.target.checked;
-                        setSearchArchive(next);
-                        try {
-                          window.localStorage.setItem(
-                            SEARCH_ARCHIVE_KEY,
-                            next ? "true" : "false",
-                          );
-                        } catch {
-                          // Private mode or a blocked origin: keep the in-memory
-                          // choice for this session instead of failing the toggle.
-                        }
+                    "div",
+                    { className: "gp-find-tools" },
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "gp-find-filter-toggle",
+                        "aria-expanded": searchFilters.open ? "true" : "false",
+                        "aria-controls": "gp-find-filters",
+                        onClick: () =>
+                          setSearchFilters((value) => ({
+                            ...value,
+                            open: !value.open,
+                          })),
                       },
-                    }),
-                    h("span", null, t("searchArchived")),
+                      st("filter"),
+                      filterCount > 0
+                        ? h(
+                            "span",
+                            { className: "gp-find-count" },
+                            String(filterCount),
+                          )
+                        : null,
+                    ),
+                    h(
+                      "label",
+                      {
+                        className: "gp-find-archive",
+                        title: t("searchArchivedHint"),
+                      },
+                      h("input", {
+                        type: "checkbox",
+                        checked: searchArchive,
+                        onChange: (e) => {
+                          const next = e.target.checked;
+                          setSearchArchive(next);
+                          update({ searchArchived: next });
+                          try {
+                            window.localStorage.setItem(
+                              SEARCH_ARCHIVE_KEY,
+                              next ? "true" : "false",
+                            );
+                          } catch {
+                            // Private mode or a blocked origin: keep the in-memory
+                            // choice for this session instead of failing the toggle.
+                          }
+                        },
+                      }),
+                      h("span", null, t("searchArchived")),
+                    ),
                   ),
                 ),
+                searchFilters.open &&
+                  h(
+                    "div",
+                    {
+                      id: "gp-find-filters",
+                      className: "gp-find-filters",
+                      role: "group",
+                      "aria-label": st("filter"),
+                    },
+                    h(
+                      "label",
+                      { className: "gp-find-field" },
+                      h("span", null, st("filterProject")),
+                      h(
+                        "select",
+                        {
+                          value: searchFilters.project,
+                          onChange: (e) =>
+                            applyFilter({ project: e.target.value }),
+                        },
+                        h("option", { value: "" }, st("anyProject")),
+                        projectOptions.map((name) =>
+                          h("option", { key: name, value: name }, name),
+                        ),
+                      ),
+                    ),
+                    h(
+                      "label",
+                      { className: "gp-find-field" },
+                      h("span", null, st("filterWorkspace")),
+                      h(
+                        "select",
+                        {
+                          value: searchFilters.workspace,
+                          onChange: (e) =>
+                            applyFilter({ workspace: e.target.value }),
+                        },
+                        h("option", { value: "" }, st("anyWorkspace")),
+                        workspaceOptions.map((option) =>
+                          h(
+                            "option",
+                            { key: option.key, value: option.key },
+                            option.title,
+                          ),
+                        ),
+                      ),
+                    ),
+                    h(
+                      "label",
+                      { className: "gp-find-field" },
+                      h("span", null, st("filterDate")),
+                      h(
+                        "select",
+                        {
+                          value: searchFilters.date,
+                          onChange: (e) =>
+                            applyFilter({ date: e.target.value }),
+                        },
+                        SEARCH_DATE_RANGES.map((range) =>
+                          h(
+                            "option",
+                            { key: range, value: range },
+                            st(
+                              range === "all"
+                                ? "dateAll"
+                                : range === "today"
+                                  ? "dateToday"
+                                  : range === "7d"
+                                    ? "date7"
+                                    : "date30",
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    h(
+                      "div",
+                      { className: "gp-find-filters-foot" },
+                      h(
+                        "label",
+                        { className: "gp-find-check" },
+                        h("input", {
+                          type: "checkbox",
+                          checked: searchFilters.pinned,
+                          onChange: (e) =>
+                            applyFilter({ pinned: e.target.checked }),
+                        }),
+                        h("span", null, st("filterPinned")),
+                      ),
+                      h(
+                        "label",
+                        { className: "gp-find-check" },
+                        h("input", {
+                          type: "checkbox",
+                          checked: searchFilters.archived,
+                          onChange: (e) =>
+                            applyFilter({ archived: e.target.checked }),
+                        }),
+                        h("span", null, st("filterArchivedOnly")),
+                      ),
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "gp-find-reset",
+                          disabled: filterCount === 0,
+                          onClick: () =>
+                            applyFilter({
+                              project: "",
+                              workspace: "",
+                              date: "all",
+                              pinned: false,
+                              archived: false,
+                            }),
+                        },
+                        st("resetFilters"),
+                      ),
+                    ),
+                  ),
+                findContext &&
+                  h(
+                    "section",
+                    {
+                      id: "gp-find-context",
+                      className: "gp-find-context",
+                      "aria-label": st("contextTitle"),
+                    },
+                    h(
+                      "div",
+                      { className: "gp-find-context-head" },
+                      h("strong", null, st("contextTitle")),
+                      h(
+                        "span",
+                        {
+                          className: "gp-find-context-title",
+                          title: findContext.id,
+                        },
+                        findContext.title || displayTitle(findContext.id),
+                      ),
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "gp-find-context-close",
+                          title: st("contextClose"),
+                          "aria-label": st("contextClose"),
+                          onClick: closeFindContext,
+                        },
+                        "×",
+                      ),
+                    ),
+                    findContext.status === "loading"
+                      ? h(
+                          "div",
+                          {
+                            className: "gp-find-context-status",
+                            role: "status",
+                          },
+                          st("contextLoading"),
+                        )
+                      : findContext.status === "gone" ||
+                          findContext.status === "unsupported" ||
+                          findContext.status === "error"
+                        ? h(
+                            "div",
+                            {
+                              className: "gp-find-context-status",
+                              role: "status",
+                              title: findContext.error || undefined,
+                            },
+                            findContext.status === "gone"
+                              ? st("contextGone")
+                              : findContext.status === "unsupported"
+                                ? st("contextUnsupported")
+                                : t("searchFailed") + ": " + findContext.error,
+                          )
+                        : findContext.messages.length === 0
+                          ? h(
+                              "div",
+                              { className: "gp-find-context-status" },
+                              st("contextEmpty"),
+                            )
+                          : h(
+                              "div",
+                              {
+                                className: "gp-find-context-list",
+                                role: "list",
+                                "aria-label": st("contextTitle"),
+                              },
+                              findContext.messages.map((message, index) =>
+                                h(
+                                  "div",
+                                  {
+                                    key: message.key + "-" + index,
+                                    role: "listitem",
+                                    className: "gp-find-context-msg",
+                                    "data-match": message.match
+                                      ? "true"
+                                      : undefined,
+                                    "aria-current":
+                                      index === findContext.index
+                                        ? "true"
+                                        : undefined,
+                                  },
+                                  h(
+                                    "span",
+                                    { className: "gp-find-context-role" },
+                                    message.role === "assistant"
+                                      ? st("roleAssistant")
+                                      : st("roleUser"),
+                                  ),
+                                  h(
+                                    "span",
+                                    { className: "gp-find-context-text" },
+                                    ...markedRuns(message.text),
+                                  ),
+                                ),
+                              ),
+                            ),
+                    h(
+                      "div",
+                      { className: "gp-find-context-foot" },
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          disabled:
+                            findContext.status !== "ready" ||
+                            findContext.offset <= 0,
+                          onClick: () =>
+                            requestContext(
+                              findContext.id,
+                              findContext.query,
+                              Math.max(0, findContext.offset - 1),
+                              findContext.title,
+                            ),
+                        },
+                        "↑ " + st("contextPrev"),
+                      ),
+                      findContext.total > 0
+                        ? h(
+                            "span",
+                            { className: "gp-find-context-pos" },
+                            st("contextPosition")
+                              .replace("{i}", String(findContext.offset + 1))
+                              .replace("{n}", String(findContext.total)),
+                          )
+                        : null,
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          disabled:
+                            findContext.status !== "ready" ||
+                            findContext.total === 0 ||
+                            findContext.offset >= findContext.total - 1,
+                          onClick: () =>
+                            requestContext(
+                              findContext.id,
+                              findContext.query,
+                              findContext.offset + 1,
+                              findContext.title,
+                            ),
+                        },
+                        st("contextNext") + " ↓",
+                      ),
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          disabled:
+                            findContext.status !== "ready" ||
+                            findContext.messages.length === 0,
+                          onClick: copyFindContext,
+                        },
+                        st("contextCopy"),
+                      ),
+                      findContext.copy
+                        ? h(
+                            "span",
+                            {
+                              className: "gp-find-context-pos",
+                              role: "status",
+                            },
+                            findContext.copy === "ok"
+                              ? st("contextCopied")
+                              : st("contextCopyFailed"),
+                          )
+                        : null,
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          onClick: jumpFindContext,
+                          title: st("contextJumpHint"),
+                        },
+                        st("contextJump"),
+                      ),
+                      h(
+                        "span",
+                        { className: "gp-find-context-note" },
+                        st("contextJumpHint"),
+                      ),
+                    ),
+                  ),
                 h(
                   "div",
                   {
@@ -1924,61 +4524,146 @@ window.__ModuleLoader__.load({
                     role: "listbox",
                     "aria-label": t("searchOpen"),
                   },
-                  shown.map((row, i) => {
-                    const header =
-                      findTab === "all" &&
-                      (i === 0 || row.group !== shown[i - 1].group)
-                        ? h(
+                  empty
+                    ? h(
+                        "div",
+                        { className: "gp-find-empty" },
+                        h(
+                          "span",
+                          {
+                            className: "gp-find-empty-icon",
+                            "aria-hidden": "true",
+                          },
+                          searchIcon(),
+                        ),
+                        h("strong", null, t("searchEmptyTitle")),
+                        h("span", null, t("searchEmptyHint")),
+                      )
+                    : shown.map((row, i) => {
+                        const header =
+                          findTab === "all" &&
+                          (i === 0 || row.group !== shown[i - 1].group)
+                            ? h(
+                                "div",
+                                {
+                                  key: "group-" + row.group,
+                                  className: "gp-find-group",
+                                  role: "presentation",
+                                },
+                                t(
+                                  SEARCH_GROUP_LABELS[row.group] ||
+                                    "groupSessions",
+                                ),
+                                h(
+                                  "span",
+                                  { className: "gp-find-count" },
+                                  String(groupCount(row.group)),
+                                ),
+                              )
+                            : null;
+                        return [
+                          header,
+                          h(
                             "div",
                             {
-                              key: "group-" + row.group,
-                              className: "gp-find-group",
-                              role: "presentation",
+                              key: row.id + "-item",
+                              className: "gp-find-item",
                             },
-                            t(
-                              SEARCH_GROUP_LABELS[row.group] || "groupSessions",
-                            ),
-                          )
-                        : null;
-                    return [
-                      header,
-                      h(
-                        "button",
-                        {
-                          key: row.id,
-                          role: "option",
-                          "aria-selected": i === active,
-                          "data-active": i === active ? "true" : undefined,
-                          className: "gp-find-row",
-                          onClick: () => openResult(row.id),
-                        },
-                        h(
-                          "span",
-                          { className: "gp-find-title" },
-                          ...markedRuns(row.title),
-                        ),
-                        h(
-                          "span",
-                          { className: "gp-find-where" },
-                          row.archived
-                            ? h(
+                            h(
+                              "button",
+                              {
+                                key: row.id,
+                                id: `gp-find-option-${i}`,
+                                role: "option",
+                                "aria-selected": i === active,
+                                tabIndex: -1,
+                                "data-active":
+                                  i === active ? "true" : undefined,
+                                className: "gp-find-row",
+                                title: row.title,
+                                onClick: () => openResult(row.id),
+                              },
+                              h(
                                 "span",
-                                { className: "gp-find-chip" },
-                                t("chipArchived"),
-                              )
-                            : null,
-                          row.workspace,
-                        ),
-                        row.snippet
-                          ? h(
-                              "span",
-                              { className: "gp-find-snippet" },
-                              ...markedRuns(row.snippet),
-                            )
-                          : null,
-                      ),
-                    ];
-                  }),
+                                { className: "gp-find-title" },
+                                ...markedRuns(row.title),
+                                row.orig
+                                  ? h(
+                                      "span",
+                                      {
+                                        key: "orig",
+                                        className: "gp-find-orig",
+                                        title: st("originalTitle"),
+                                      },
+                                      " · " + row.orig,
+                                    )
+                                  : null,
+                              ),
+                              h(
+                                "span",
+                                { className: "gp-find-where" },
+                                row.archived
+                                  ? h(
+                                      "span",
+                                      { className: "gp-find-chip" },
+                                      t("chipArchived"),
+                                    )
+                                  : null,
+                                row.workspace
+                                  ? h(
+                                      "span",
+                                      { className: "gp-find-workspace" },
+                                      row.workspace,
+                                    )
+                                  : null,
+                                ago(row.updatedAt)
+                                  ? h(
+                                      "span",
+                                      { className: "gp-find-time" },
+                                      ago(row.updatedAt),
+                                    )
+                                  : null,
+                              ),
+                              h(
+                                "span",
+                                {
+                                  className: "gp-find-badge",
+                                  "data-match": matchKey(row),
+                                },
+                                t(matchKey(row)),
+                              ),
+                              row.snippet
+                                ? h(
+                                    "span",
+                                    { className: "gp-find-snippet" },
+                                    ...markedRuns(row.snippet),
+                                  )
+                                : null,
+                            ),
+                            row.bodyHit && searchText !== ""
+                              ? h(
+                                  "button",
+                                  {
+                                    key: row.id + "-context",
+                                    type: "button",
+                                    className: "gp-find-context-open",
+                                    title: st("contextOpenHint"),
+                                    onClick: (e) => {
+                                      e.stopPropagation?.();
+                                      requestContext(
+                                        row.id,
+                                        searchText,
+                                        0,
+                                        row.title,
+                                      );
+                                    },
+                                  },
+                                  st("contextOpen"),
+                                )
+                              : null,
+                          ),
+                        ];
+                      }),
                 ),
                 statusText
                   ? h(
@@ -1989,6 +4674,17 @@ window.__ModuleLoader__.load({
                         title: failed ? hits.error : undefined,
                       },
                       statusText,
+                      ready &&
+                        shown.length === 0 &&
+                        all.rows.length === 0 &&
+                        filterCount === 0 &&
+                        !failed
+                        ? h(
+                            "span",
+                            { className: "gp-find-status-hint" },
+                            t("noMatchesHint"),
+                          )
+                        : null,
                     )
                   : null,
                 ready &&
@@ -1998,7 +4694,17 @@ window.__ModuleLoader__.load({
                     { className: "gp-find-status", role: "status" },
                     t("searchMore").replace("{n}", String(limit)),
                   ),
-                h("div", { className: "gp-find-hint" }, t("searchHint")),
+                h(
+                  "div",
+                  { className: "gp-find-hint" },
+                  h("span", null, t("searchHint")),
+                  h("span", null, t("searchTabHint")),
+                  h(
+                    "span",
+                    { className: "gp-find-scope-note" },
+                    t("searchScopeNote"),
+                  ),
+                ),
                 h(
                   "div",
                   {
@@ -2036,13 +4742,14 @@ window.__ModuleLoader__.load({
                         },
                       },
                       t(SEARCH_TAB_LABELS[key]),
-                      counts[key] > 0
-                        ? h(
-                            "span",
-                            { className: "gp-find-count" },
-                            String(counts[key]),
-                          )
-                        : null,
+                      h(
+                        "span",
+                        {
+                          className: "gp-find-count",
+                          "data-zero": counts[key] === 0 ? "true" : undefined,
+                        },
+                        String(counts[key]),
+                      ),
                     ),
                   ),
                 ),
@@ -2051,9 +4758,18 @@ window.__ModuleLoader__.load({
           ),
         archiveConfirm !== null &&
           h(
-            "div",
+            "dialog",
             {
               className: "gp-find",
+              ref: (node) => {
+                if (node && !node.open) node.showModal();
+              },
+              role: "alertdialog",
+              "aria-label": t("archiveActive"),
+              onCancel: (e) => {
+                e.preventDefault();
+                if (!busy) setArchiveConfirm(null);
+              },
               onMouseDown: (e) => {
                 if (e.target === e.currentTarget && !busy)
                   setArchiveConfirm(null);
@@ -2063,9 +4779,6 @@ window.__ModuleLoader__.load({
               "div",
               {
                 className: "gp-find-panel gp-confirm",
-                role: "alertdialog",
-                "aria-modal": "true",
-                "aria-label": t("archiveActive"),
                 onKeyDown: (e) => {
                   if (e.key === "Escape" && !busy) {
                     e.preventDefault();
@@ -2131,8 +4844,8 @@ window.__ModuleLoader__.load({
     }
     // ---- Search entry point ------------------------------------------------
     // There is exactly one search surface: the sidebar palette, backed by the
-    // Host's global index over every stored conversation (titles, message text
-    // and tool calls). The conversation header only keeps a button that asks
+    // Host's global index over every stored conversation (titles and message
+    // text). The conversation header only keeps a button that asks
     // the sidebar to open that palette, so no transcript-only search exists
     // that could disagree with the global one.
     const TRIGGER_CSS = `.gp-find-open{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer}.gp-find-open:hover{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}`;
@@ -2204,12 +4917,45 @@ window.__ModuleLoader__.load({
               locale: "local.globalPins",
               inject: () => ({
                 api: {
+                  readSettings: () => localData("settings"),
+                  saveSettings: (settings, revision) =>
+                    localData("settings", "", { settings, revision }),
+                  preview: (id, signal) =>
+                    localData(
+                      "preview",
+                      `&id=${encodeURIComponent(id)}`,
+                      undefined,
+                      signal,
+                    ),
                   open: (id) => ctx.uiWorkspace.openSession(id),
-                  searchContent: async (query, signal) => {
-                    const url = `${SEARCH_ENDPOINT}?q=${encodeURIComponent(query)}`;
+                  searchContent: async (query, signal, ids) => {
+                    // `ids === null` keeps the original GET search. An array
+                    // (including an empty one) asks the Host to restrict the
+                    // index before its result cap, so the client's scope and
+                    // filters never lose a qualifying session to truncation.
+                    const restricted = Array.isArray(ids);
+                    const url = restricted
+                      ? `${SEARCH_ENDPOINT}?op=search`
+                      : `${SEARCH_ENDPOINT}?q=${encodeURIComponent(query)}&limit=50`;
                     const response = await fetch(url, {
                       signal,
-                      headers: { accept: "application/json" },
+                      method: restricted ? "POST" : "GET",
+                      headers: restricted
+                        ? {
+                            accept: "application/json",
+                            "content-type": "application/json",
+                            "X-Global-Pins": "1",
+                          }
+                        : { accept: "application/json" },
+                      ...(restricted
+                        ? {
+                            body: JSON.stringify({
+                              q: query,
+                              limit: 50,
+                              ids,
+                            }),
+                          }
+                        : {}),
                     });
                     const payload = await response.json().catch(() => null);
                     if (!response.ok || !payload || payload.ok !== true)
@@ -2217,6 +4963,47 @@ window.__ModuleLoader__.load({
                         payload?.error ||
                           `search request failed (${response.status})`,
                       );
+                    return payload;
+                  },
+                  // Context around one matching message. `offset` is the
+                  // zero-based ordinal of that match inside the conversation,
+                  // not a message or character offset. A Host that predates
+                  // this op answers with a search payload (or 404/501), which
+                  // the caller reports as an explicit unsupported state.
+                  context: async (sessionId, query, offset, signal) => {
+                    const url = `${SEARCH_ENDPOINT}?op=context&id=${encodeURIComponent(sessionId)}&q=${encodeURIComponent(query)}&offset=${Number(offset) || 0}`;
+                    const response = await fetch(url, {
+                      signal,
+                      headers: { accept: "application/json" },
+                    });
+                    const payload = await response.json().catch(() => null);
+                    if (response.status === 404) {
+                      const failure = new Error(
+                        payload?.error || "session not found",
+                      );
+                      failure.code = "gone";
+                      throw failure;
+                    }
+                    if (response.status === 501) {
+                      const failure = new Error(
+                        payload?.error || "context unsupported",
+                      );
+                      failure.code = "unsupported";
+                      throw failure;
+                    }
+                    if (!payload || payload.ok !== true) {
+                      const failure = new Error(
+                        payload?.error ||
+                          `context request failed (${response.status})`,
+                      );
+                      failure.code = "error";
+                      throw failure;
+                    }
+                    if (!Array.isArray(payload.messages)) {
+                      const failure = new Error("context unsupported");
+                      failure.code = "unsupported";
+                      throw failure;
+                    }
                     return payload;
                   },
                   start: (id) => ctx.uiWorkspace.startSession(id),
@@ -2236,6 +5023,12 @@ window.__ModuleLoader__.load({
                     });
                     if (!r.ok) throw new Error(r.error.message);
                   },
+                  pickDirectory:
+                    typeof window.__DSH_DIRECTORY_PICKER__?.pick === "function"
+                      ? () => window.__DSH_DIRECTORY_PICKER__.pick()
+                      : typeof ctx.uiWorkspace.pickDirectory === "function"
+                        ? () => ctx.uiWorkspace.pickDirectory()
+                        : null,
                   create: async (path) => {
                     const g = await ctx.workspaces.create({ path });
                     await ctx.uiWorkspace.openWorkspace(g.workspaceId);
@@ -2261,6 +5054,11 @@ window.__ModuleLoader__.load({
         isWorkday,
         recentWindowStart,
         withinRecentDays,
+        normalizeSearch,
+        compactSearch,
+        includesAllTerms,
+        titleRelevance,
+        searchMatchFlags,
       },
     };
   },

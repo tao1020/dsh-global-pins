@@ -1,64 +1,44 @@
 # Global pinned conversations
 
-会话散落在不同工作区，重要内容不好找？全局置顶把你选中的会话集中到侧边栏顶部，支持拖拽排序和清晰的插入位置提示，也可按最近更新时间自动排序。顶部放大镜或 Cmd/Ctrl+F 可以按会话名称、工作区、消息内容或执行过的命令搜索全部会话。会话完成后，小绿点提醒你查看。
+在 DeepSeek Harness 侧栏跨工作区置顶会话，用 `Cmd/Ctrl+F` 搜索标题和聊天正文。停用插件即可恢复原侧栏。插件使用公开的 `sidebar.workspaces` 插槽，不改动宿主文件。
 
-![Running conversation and row actions in the global pinned section](docs/sidebar-running.png)
+## 安装与升级
 
-A running conversation shows only the spinning ring until the row is hovered or focused; pin and archive then take its place in the same slot. This illustration is a synthetic mock rendered from the plugin's own styling, not a screenshot of real conversations.
+从 [GitHub Releases](https://github.com/tao1020/dsh-global-pins/releases/latest) 复制已发布版本的 `.tgz` 地址，在 DSH 中安装。开发中的 v1.4.0 需等发布后才能通过该地址下载。使用本地链接的开发者不必重装，更新后请完全退出并重新启动 DSH，让客户端和宿主使用相同版本。
 
-A standalone DSH bundle for the `sidebar.workspaces` public slot. It replaces that browsing region at priority -100 (this Harness version selects the lowest numeric priority); it does not modify Harness files or import internal Client modules. Disable the bundle to restore the shipped browser.
+## 整理会话
 
-## Install
+- 置顶和最近都是快捷入口。会话始终保留在原工作区，两处的置顶、归档和别名状态一致。把会话拖到置顶区即可置顶，点取消置顶不改变原组顺序。把置顶行拖回原工作区可指定插入位置，不支持跨工作区移动。
+- 点击「⋯」选择手动排序、最近更新或固定优先。切换模式会保留手动顺序。按最近更新排序时拖动会切换到手动排序。固定优先模式下，拖动置顶行会把它放到固定区，其余置顶行仍按更新时间排序。置顶还可以按项目或自定义分组显示。
+- 默认显示最近 7 个自然日，按今天、昨天和更早分组。可改为 1 天、3 个工作日、14 天或 30 天。工作日默认按周一到周五计算。最近不重复显示已置顶、已归档和空白会话。
+- 点击工作区标题、箭头或数量即可折叠。全部收起和展开不影响顶部快捷入口。拖动工作区标题可以排序。进入「⋯ → 插件设置」管理固定、隐藏、恢复、只展开当前工作区、项目简称和颜色。多个工作区使用相同简称即可归入同一项目。
+- 右键会话可以改名、设置别名、覆盖项目、创建分支或上下移动。别名只影响本插件，清空后恢复原标题。旧式 `3-[项目]任务` 不会批量改写。鼠标悬停约 400 毫秒或用键盘聚焦，可查看原标题、工作区、时间及本地索引中已有的最近对话摘录。设置中可关闭预览。
+- 通过右键多选、`Cmd/Ctrl` 点击或 `Shift` 连选，可以批量置顶、取消置顶、分组、归档或恢复。自定义分组用于置顶视图，分组本身不改变工作区或置顶状态。
 
-Install the prebuilt release in DeepSeek Harness using this package URL:
+**批量归档不会停止任务。** 确认后逐项执行，跳过正在运行的会话；宿主拒绝归档时会列出定时任务、后台任务、子代理等原因。单条归档仍保留宿主的单独确认：选择「归档并停止」会停止活动并删除该会话的定时任务，无法撤销。
 
-```text
-https://github.com/tao1020/dsh-global-pins/releases/download/v1.3.0/local-global-pins-1.3.0.tgz
-```
+## 搜索和隐私
 
-Or with the Harness CLI:
+在侧栏或会话顶部点击放大镜，也可按 `Cmd/Ctrl+F`。用空格分隔关键词，如「索引 重建」。可按标题、内容、工作区分类查看，展开筛选可限定项目、工作区、日期、置顶和归档状态。上下键选择，回车打开，Esc 关闭。正文命中支持查看相邻消息、复制和切换命中。拼音首字母和近似匹配只作辅助，多音字或错字不保证命中。
 
-```sh
-dsh plugin add https://github.com/tao1020/dsh-global-pins/releases/download/v1.3.0/local-global-pins-1.3.0.tgz
-```
+DSH 0.3.0-rc.1 的公开接口只能打开会话，不能将聊天区滚动到指定消息。请在搜索预览里逐条定位和查看高亮。
 
-Tested with DeepSeek Harness `0.2.1-rc.5`. No build step or npm account is required. The package keeps its original `@local/global-pins` identity so existing local installations update rather than install a second copy.
+正文搜索先按范围筛选，再返回前 50 个会话。精确和拼音匹配都没有结果时，才会对至少 4 个字符的关键词尝试一次编辑距离内的近似匹配。
 
-## Behavior
+搜索在本机运行，不会把聊天记录或关键词发给外部模型。首次建索引时可先查标题，之后每 20 秒检查更新。**索引含明文，请勿分享或备份 `cache/global-pins-search`。** 索引排除工具调用、工具输出、推理和子代理会话。归档不等于删除索引。
 
-- Pins use the existing Host workspace pin registry, shared across workspaces. Workspace membership is never rewritten.
-- Pinned rows appear once in the global section. Unpin returns a conversation to its original workspace and preserves its saved group position.
-- Last updated uses the same Client summary `updatedAt` value as the original browser. Manual order is stored in this browser under `local.global-pins.v1`.
-- Drag a conversation into the pin section to pin it. Drag within a section to reorder and switch to manual mode. A highlighted line and dot show the insertion point above/below a row or at the section end. Invalid or unchanged positions show no marker. Drag a pin back onto its own workspace to unpin and insert at the indicated position; the ordinary unpin button still restores the saved group position. Cross-workspace moves are rejected.
-- The pinned heading's ellipsis opens Manual / Last updated options, with a check beside the current mode. Selecting an option, leaving the control, or pressing Escape closes the popup. Selecting the current mode preserves its order.
-- New pins lead existing manual pins. Switching to recent clears saved manual layout; switching back freezes the currently visible chronology, including hidden archive positions.
-- Right-click a conversation, or press Shift+F10 / the context-menu key while its title is focused, to open the owned action menu: rename, fork, archive/restore, and move up/down. Arrow keys/Home/End navigate; Escape closes and restores focus to the title, and leaving the menu dismisses it. Rows no longer carry a per-row ellipsis button, so the trailing edge only holds real actions.
-- Session rename replaces the title in that same row. Opening the editor focuses the input with the whole title selected, so typing replaces it directly. Enter saves; Escape cancels. Composition input does not accidentally save/cancel. Empty names are rejected; failed saves keep the draft for retry; pending requests cannot duplicate. The input retains its native text-edit context menu. Workspace rename and Add workspace keep their separate forms.
-- Pin and archive actions sit on the right with native 14px SVG artwork and 24px button targets; while a conversation is running they appear once the row is hovered or focused. Hover highlights the full conversation row, not only its title. Workspace rows support new sessions and rename. Add workspace accepts an existing absolute directory path.
-- The magnifier beside the "Global pins" heading, or Cmd/Ctrl+F from any conversation, opens one search overlay that covers every conversation in every workspace, archived ones included. Title and workspace-name matches are computed in the browser; message content comes from a local index the plugin keeps in the Host, so no deployment setting has to be turned on. The index is built on first use (a progress line reports how many conversations are indexed so far and name matches keep working meanwhile), refreshed every 20 seconds and extended incrementally as logs grow, so a new turn is searchable within a moment. Indexing reads every session log under the Harness session directory and skips subagent conversations because they never appear in the sidebar. Matching is a case-insensitive substring test over the display title, message text and the tool calls a session made — tool name plus the first 400 characters of its arguments, because the whole log of a busy session does not fit in memory, so tool results stay out — Chinese included, so a phrase works as typed — and several space-separated words must all appear. The phrase is trimmed, stripped of NUL and clamped to 200 UTF-16 units without splitting an emoji. Title matches come first in last-updated order, content-only matches follow with a snippet, and duplicates appear once. Results sit above a row of category tabs at the bottom of the panel — All, Chats, Workspaces and Content — each with the number of rows it holds; picking one shows only that category, and only the All tab keeps the small "Chats"/"Workspaces"/"Content" headings. A category with no hits says so instead of showing an empty list. The list shows up to 50 rows at a time and a "narrow your search" note when more are held, and every query term is marked in the title and snippet. Arrow keys cycle the tabs when one is focused. An "Include archived" checkbox sits at the right end of the search field, on by default and remembered in this browser: with it off, conversations archived in the sidebar are hidden from both groups. Archived results carry a small "Archived" chip and open normally. Typing is debounced by 250ms and superseded or closed requests are aborted. Up/Down select, Enter opens the highlighted conversation and closes the overlay, Escape closes and returns focus to the magnifier, and Tab stays inside the dialog (it also reaches the archive checkbox). Blank drafts are excluded; workspace labels appear on each result, or its directory when the workspace is not loaded. Failures are reported in the status line while name matches stay usable.
-- A target button beside the magnifier jumps to the current session: it expands that session's workspace when needed, reveals archived rows when required, scrolls the row into view and flashes it briefly. Conversation rows use 13px text on 32px tracks, and every section heading (Global pins and each workspace name) sits on a translucent grey band, so sections read as separate areas without tinting the conversation rows themselves.
-- The sidebar header is one banded toolbar with two tabs, "Global pins" and "Recent". The active tab is an inset pill on the toolbar surface, so the pair reads as a switch instead of two stacked section headers, and each section keeps its own bordered heading band below the tabs.
-- Cmd/Ctrl+F is the global search: it opens the same sidebar palette described above and focuses its query field, from any conversation. The magnifier in the conversation header just dispatches the same request, so there is no second, transcript-only search and no "load earlier messages" button to page history in. The chord never fires while Alt or Shift is held, and pressing it again focuses the field of an open palette without losing what was typed.
-- Conversations touched inside the last three working days that are not pinned collect under the "Recent" tab, newest first, no matter which workspace created them. Working days skip Saturday and Sunday plus the public holidays in the plugin's `HOLIDAYS` set, and count weekend make-up workdays from `MAKEUP_WORKDAYS` as working days; both sets sit at the top of `client.js` and need a yearly refresh against the State Council notice. The window refreshes at local midnight and whenever the window becomes visible again, so a Friday conversation is still under "Recent" on Monday morning, and older ones drop back into their own workspace unless they were pinned. A conversation created earlier but used inside the window also counts as recent, because Harness only exposes `updatedAt` to plugins. Rows there cannot be dragged or moved up/down; rename, fork, archive and pin still work. Pinned, archived and blank conversations never appear there, and an empty window says so instead of showing a blank list.
-- The "Global pins" heading carries the same left fold triangle as workspace headings, so the whole pinned block can be collapsed while its magnifier, target and menu stay reachable. Collapsed sections keep only a small gap, and folding keeps the clicked heading at the same screen position instead of letting the list jump back to the top.
-- Archiving a conversation that still owns live work (a running turn, a subagent, a background job, or a scheduled task) is refused by Harness with `workspace/session-active`. Instead of showing that as a plain error, the plugin opens one confirmation listing exactly what must stop — each scheduled task by name — with Cancel as the focused choice. Accepting archives with `stopActivity`, which cancels the turn, its subagents and background jobs and deletes the conversation's scheduled tasks; those deletions cannot be undone. Nothing is stopped before you confirm, and dismissing the dialog changes nothing. The same confirmation covers the row's archive button and the right-click menu.
-- A running conversation shows a continuously animated spinning ring at the row's right. The ring replaces the old "◌" glyph before the title and keeps a fixed 48px slot, so the title never jumps when pin/archive swap in on hover or keyboard focus. Reduced-motion users get the static arc instead of rotation; the ring has an English/Chinese accessible label.
-- Pinned and ordinary rows show a small green completion-unread dot on the right, using the native `useSessionStatus` snapshot and theme token. The dot has an English/Chinese accessible label. Running takes priority; archived and blank rows never show completion dots. Native status overrides the summary's running flag when present, including explicit `false`; otherwise the summary remains the fallback. Harness owns unread tracking and acknowledgement when opening a session; the plugin does not keep a separate unread registry.
+设置保存到 `$DSH_HOME/global-pins/settings.json`，未设置 `DSH_HOME` 时使用 `~/.dsh/global-pins/settings.json`。首次使用会读取当前浏览器的旧排序。可以从插件设置导出或导入 JSON。文件包含别名、项目名、分组和会话标识，可能涉及隐私，建议只保存到自己的私有备份。插件本身不会上传任何文件。配置文件不是聊天记录，也不能代替宿主的置顶和归档数据。保存失败时可点「重试」。如果另一窗口已保存新设置，请先导出本地修改，再点「重新读取」核对磁盘版本。
 
-## Compatibility limits
+## Development
 
-This is a replacement browser, not a wrapper around private components. It does not preserve the native search dialog (its filter tabs, saved searches and result grouping), workspace tree mode, child-activity/scheduled-task indicators, approval/question status badges, directory-picker dialogs, per-workspace show-more watermarks, custom row slots, or a bulk archive confirmation. Archiving a conversation that still owns running work is refused by Harness; the plugin turns that refusal into one confirmation (see above) instead of stopping work silently. Workspace removal is not provided. Saved view layout is browser-local, not synced between devices; storage events synchronize other tabs of the same origin. Host authorization remains authoritative.
-
-Live Client Inspect confirms the plugin owns the sidebar slot, and the user confirmed the pinned section is visible and pinning/dragging work. The agent could not independently inspect screenshots or drive the desktop UI: the browser entry requires authentication and native accessibility permission is unavailable. Unit tests are not a substitute for full end-to-end visual coverage.
-
-## Development checks
+The bundle registers the public sidebar slot at priority -100. It is not a wrapper around private host components. The host owns session membership, activity checks and authorization. No build step, install script or external search service is required.
 
 ```sh
 node --check client.js
+node --check index.js
 npm test
-npx --yes prettier@3.6.2 --check client.js index.js test/*.test.js package.json locale/en.json locale/zh.json
+npm pack --dry-run
+npx --yes prettier@3.6.2 --check '*.js' 'test/*.test.js' package.json 'locale/*.json'
 ```
 
-The 103 regression tests cover ordering/partition helpers, Host delegation/validation, and Browser hook/event behavior using a small VM harness (55 tests). Existing sorting, drag/storage races, and unread status checks remain. New checks execute the registered `apply`/slot `inject` API with scoped injection enforcement for both `remote` and `remote.session`; cover same-row rename, success/refusal/rejection/retry, pending duplicates, empty input, composition, cancellation and focus; assert the rename editor's mount ref focuses then selects the whole title and keeps its identity across typing; verify the running spinner markup, localization and hover/focus reveal CSS; assert rows expose no ellipsis while the right-click menu still lists every action; exercise the search palette (debounce and abort wiring, local-first merge order under small group headings, snippet rendering, Enter open, Escape focus restore, error/empty states, index-building progress, the Include-archived toggle including its chip, the Host fetch route, category tabs with their counts and empty state, term marking, trigger disabled during rename); check that the locator enables only with a current session, expands a folded workspace and marks the row; assert the compact row scale and the translucent section-header band; verify the Recent tab holds only unpinned rows inside the working-day window in newest-first order, keeps pinned/archived/blank rows out, drops older rows back into their workspace and marks recent rows as fixed (no drag, no move actions) with window boundaries taken from `recentWindowStart` so the case reads the same on every weekday; check that the window counts working days back over weekends, honours declared holidays and make-up workdays, and stops at its own start; assert the pinned heading folds its rows while keeping its tools, the compact spacing rules, and local-calendar day bucketing; check native icon dimensions and full-row hover CSS; and verify that an archive refusal opens the confirmation with the named work and its scheduled tasks, that nothing is stopped before the confirm, that the confirmed retry passes `stopActivity`, that dismissing changes nothing, that unrelated failures still show their own error, and that the refusal text alone still names the work when the structured payload is missing; assert that Cmd/Ctrl+F, and only that chord, opens and refocuses the one palette while the header button dispatches the same request; confirm the index collects tool calls, matches a display title, and clips long arguments. These are hook/event and CSS-contract tests, not actual DOM layout or desktop interaction. Native unread lifecycle, real animation/paint, focus/IME behavior, and menu positioning/clipping still need end-to-end visual checks. This patch was not independently desktop-validated.
-
-The bundle logo is original artwork. Row pin icons match the shipped Harness outline/filled pin paths. No runtime dependencies or install scripts are required.
+Browser tests exercise hooks and event handlers, not actual desktop rendering, native picker permissions or system keyboard shortcuts. Use synthetic conversations for tests and do not include the private index in bug reports.
