@@ -491,6 +491,7 @@ window.__ModuleLoader__.load({
       restore: "Restore",
       rename: "Rename",
       fork: "Fork",
+      navigateWorkspace: "Go to workspace",
       more: "Actions",
       sort: "Sort conversations",
       untitled: "Untitled",
@@ -616,6 +617,7 @@ window.__ModuleLoader__.load({
       restore: "恢复",
       rename: "重命名",
       fork: "分叉",
+      navigateWorkspace: "导航到对应工作区",
       more: "操作",
       sort: "会话排序",
       untitled: "未命名",
@@ -777,9 +779,9 @@ window.__ModuleLoader__.load({
 .gp [data-drop="before"]::before{top:-1px}.gp [data-drop="before"]::after{top:-3px}
 .gp [data-drop="after"]::before,.gp [data-drop="end"]::before{bottom:-1px}
 .gp [data-drop="after"]::after,.gp [data-drop="end"]::after{bottom:-3px}
-.gp-row[data-flash=true]{animation:gp-flash 1.4s ease-out}
+.gp-row[data-flash=true],.gp-header[data-flash=true]{animation:gp-flash 1.4s ease-out}
 @keyframes gp-flash{0%,55%{background:var(--gp-line-strong)}}
-@media (prefers-reduced-motion:reduce){.gp-row[data-flash=true]{animation:none}}
+@media (prefers-reduced-motion:reduce){.gp-row[data-flash=true],.gp-header[data-flash=true]{animation:none}}
 .gp-find{position:fixed;inset:0;z-index:50;display:none;align-items:flex-start;justify-content:center;width:100%;height:100%;max-width:none;max-height:none;margin:0;border:0;padding:10vh 16px 16px;background:transparent;overflow:hidden;box-sizing:border-box}
 .gp-find[open]{display:flex;color:var(--gp-ink);overscroll-behavior:contain}
 .gp-find::backdrop{overflow:hidden;overscroll-behavior:contain;background:rgba(0,0,0,.3);backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px)}
@@ -909,7 +911,9 @@ window.__ModuleLoader__.load({
         [hits, setHits] = React.useState(null),
         [archiveConfirm, setArchiveConfirm] = React.useState(null),
         [reveal, setReveal] = React.useState(null),
+        [revealWorkspace, setRevealWorkspace] = React.useState(null),
         [flash, setFlash] = React.useState(null),
+        [flashWorkspace, setFlashWorkspace] = React.useState(null),
         // Local calendar day; the Recent section is rebuilt when it changes.
         [day, setDay] = React.useState(() => dayKey(Date.now()));
       const findInput = React.useRef(null),
@@ -984,11 +988,14 @@ window.__ModuleLoader__.load({
         };
       }, [day]);
       React.useEffect(() => {
-        // Drop the transient locate highlight once the row has settled.
-        if (flash === null) return;
-        const timer = setTimeout(() => setFlash(null), 1400);
+        // Drop transient locate highlights once the target has settled.
+        if (flash === null && flashWorkspace === null) return;
+        const timer = setTimeout(() => {
+          setFlash(null);
+          setFlashWorkspace(null);
+        }, 1400);
         return () => clearTimeout(timer);
-      }, [flash]);
+      }, [flash, flashWorkspace]);
       React.useEffect(() => {
         // Runs again after a fold change has rendered the target row.
         if (!reveal || typeof document === "undefined") return;
@@ -1005,6 +1012,26 @@ window.__ModuleLoader__.load({
         setFlash(reveal.id);
         setReveal(null);
       }, [reveal, fold, showArchived]);
+      React.useEffect(() => {
+        if (!revealWorkspace) return;
+        if (typeof document !== "undefined") {
+          const groups =
+            scrollBox.current?.querySelectorAll(".gp-group[data-workspace]") ??
+            [];
+          const group = Array.prototype.find.call(
+            groups,
+            (el) => el.getAttribute("data-workspace") === revealWorkspace,
+          );
+          group
+            ?.querySelector(".gp-header")
+            ?.scrollIntoView?.({ block: "center" });
+          group
+            ?.querySelector(".gp-workspace-toggle")
+            ?.focus?.({ preventScroll: true });
+        }
+        setFlashWorkspace(revealWorkspace);
+        setRevealWorkspace(null);
+      }, [revealWorkspace, fold]);
       const prefsRef = React.useRef(prefs);
       prefsRef.current = prefs;
       const [selected, setSelected] = React.useState([]),
@@ -2432,6 +2459,19 @@ window.__ModuleLoader__.load({
         if (archives.has(active)) setShowArchived(true);
         setReveal({ id: active });
       }
+      function navigateToWorkspace(id) {
+        const key = owner.get(id) ?? "ungrouped";
+        if (prefs.hiddenWorkspaces?.includes(key))
+          update({
+            hiddenWorkspaces: prefs.hiddenWorkspaces.filter((x) => x !== key),
+          });
+        if (fold[key]) {
+          const next = { ...fold };
+          delete next[key];
+          setFold(next);
+        }
+        setRevealWorkspace(key);
+      }
       // Cmd/Ctrl+F belongs to the global search from any conversation. The
       // listener runs in the capture phase so the browser's own find never
       // opens on top of the palette.
@@ -2986,6 +3026,9 @@ window.__ModuleLoader__.load({
               ...[
                 "rename",
                 "fork",
+                ...(key === "pins" || key === "recent"
+                  ? ["navigateWorkspace"]
+                  : []),
                 archived ? "restore" : "archive",
                 ...(fixed ? [] : ["up", "down"]),
                 "alias",
@@ -3002,7 +3045,9 @@ window.__ModuleLoader__.load({
                     role: "menuitem",
                     disabled: busy,
                     onClick: () => {
-                      closeMenu(action !== "rename");
+                      closeMenu(
+                        action !== "rename" && action !== "navigateWorkspace",
+                      );
                       if (lock.current) return;
                       if (action === "rename") {
                         composing.current = false;
@@ -3010,6 +3055,8 @@ window.__ModuleLoader__.load({
                         setRename({ id, key, value: originalTitle(id) });
                         return;
                       }
+                      if (action === "navigateWorkspace")
+                        return navigateToWorkspace(id);
                       if (action === "alias" || action === "project")
                         return editField(
                           action === "alias" ? "aliases" : "sessionProjects",
@@ -3915,6 +3962,7 @@ window.__ModuleLoader__.load({
             {
               key: g.workspaceId,
               className: "gp-group",
+              "data-workspace": g.workspaceId,
               "data-drop": indicator(g.workspaceId, ids),
               onDragOver: (e) => hover(e, g.workspaceId, ids),
               onDragLeave: leave,
@@ -3924,6 +3972,8 @@ window.__ModuleLoader__.load({
               "div",
               {
                 className: "gp-header",
+                "data-flash":
+                  flashWorkspace === g.workspaceId ? "true" : undefined,
                 draggable: g.workspaceId !== "ungrouped" && !rename && !busy,
                 onDragStart: (e) => {
                   workspaceDrag.current = g.workspaceId;
