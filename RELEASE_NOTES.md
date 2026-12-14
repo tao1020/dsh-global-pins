@@ -1,4 +1,17 @@
-# v1.3.0
+# v1.4.0
+
+- Project badges, one-line titles, local aliases and delayed conversation previews replace permanent timestamps. Existing session titles are not rewritten.
+- Pins and Recent are shortcuts. Workspace rows remain in place. Recent defaults to seven calendar days; custom groups, fixed-first sorting, workspace order, visibility and folds are configurable.
+- Select multiple conversations with Cmd/Ctrl-click, Shift-click or the context menu. Bulk archive requires confirmation, skips active work and reports refusals without stopping any activity.
+- Local settings support JSON export/import and revision-checked writes. Back up the settings file privately; never back up the plaintext search cache.
+- Search supports project/workspace/date filters, pinyin initials, approximate matches and message context navigation. DSH 0.3.0-rc.1 can open a session but cannot scroll to a message; navigate hits in the preview instead. Older local search caches rebuild once on upgrade.
+- Search titles and chat text locally with Cmd/Ctrl+F. Exact phrases rank ahead of scattered matches. All shows each conversation once; title and content filters can both include the same conversation.
+- The private local cache contains **plaintext** user and assistant text. Do not share it. Unlike the earlier development build, this version excludes tool calls, tool output, reasoning and subagent sessions.
+- The sidebar follows the host's light and dark themes. On desktop, hover or focus a row to reveal pin and archive actions.
+- Click a workspace title to toggle its sessions, or collapse and expand all workspaces at once. Pins and Recent stay independent.
+- Add workspace opens the native folder picker when available. Cancel leaves the workspace list unchanged.
+
+# v1.3.0 (development snapshot, superseded by v1.4.0)
 
 - There is one search now. Cmd/Ctrl+F (or the magnifier in the conversation header) opens the sidebar
   search palette and focuses its query field, instead of a second, transcript-only find bar. The old bar,

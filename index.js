@@ -1,6 +1,11 @@
 // Mutations use the same Host business operations as the sidebar; no workspace
 // membership or permission data is written by this plugin.
-import { SessionSearchIndex } from "./search.js";
+import { SessionSearchIndex, searchCacheDir } from "./search.js";
+import {
+  createSettingsStore,
+  SETTINGS_LIMITS,
+  SettingsError,
+} from "./settings.js";
 
 export const inject = [
   "tools",
@@ -17,6 +22,23 @@ const REFRESH_INTERVAL_MS = 20_000;
 /** Delay the first pass so start-up work is not slowed by a full read. */
 const FIRST_PASS_DELAY_MS = 2_000;
 
+/**
+ * Largest settings document the sidebar may persist, in encoded bytes. The
+ * store owns this limit, so the route rejects exactly what the store would and
+ * never a document the store could still save.
+ */
+export const MAX_SETTINGS_BYTES = SETTINGS_LIMITS.documentBytes;
+/** Room for the JSON envelope around one settings document. */
+const MAX_BODY_BYTES = MAX_SETTINGS_BYTES + 4 * 1024;
+const MAX_ID_CHARS = 256;
+const MAX_REVISION_CHARS = 256;
+const MAX_OFFSET = 100_000;
+/** The index clamps to this range too; the write route rejects instead. */
+const MAX_SEARCH_LIMIT = 50;
+const MAX_QUERY_CHARS = 512;
+const MAX_SEARCH_IDS = 5_000;
+const MAX_SEARCH_BODY_BYTES = 512 * 1024;
+
 function isLoopback(address) {
   if (typeof address !== "string") return false;
   return (
@@ -25,6 +47,23 @@ function isLoopback(address) {
     address.startsWith("127.") ||
     address.startsWith("::ffff:127.")
   );
+}
+
+/**
+ * The `Host` header must itself name the loopback interface. Without that, a
+ * DNS-rebinding page served from an attacker domain resolves to 127.0.0.1 and
+ * then presents a matching `Origin`, so the socket address alone would let it
+ * read conversations and settings.
+ */
+function isLoopbackHost(host) {
+  let name;
+  try {
+    name = new URL(`http://${host}`).hostname;
+  } catch {
+    return false;
+  }
+  if (name === "localhost") return true;
+  return isLoopback(name.replace(/^\[|\]$/gu, ""));
 }
 
 /**
@@ -38,7 +77,8 @@ function trustedLocalRequest(request) {
   if (typeof site === "string" && site !== "same-origin" && site !== "none")
     return false;
   const host = request.headers.host;
-  if (typeof host !== "string" || host === "") return false;
+  if (typeof host !== "string" || host === "" || !isLoopbackHost(host))
+    return false;
   const origin = request.headers.origin;
   if (typeof origin !== "string" || origin === "") return true;
   try {
@@ -54,6 +94,209 @@ function sendJson(response, statusCode, value) {
     "cache-control": "no-store",
   });
   response.end(JSON.stringify(value));
+}
+
+function sendStatus(response, statusCode, headers = {}) {
+  response.writeHead(statusCode, headers);
+  response.end();
+}
+
+/** A rejected request whose status code the route returns verbatim. */
+class HttpError extends Error {
+  constructor(statusCode, message) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Read a request body, refusing anything past `limit` before it is buffered
+ * whole. The declared length is checked first so an oversized upload never
+ * reaches memory.
+ */
+function readBody(request, limit) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    let settled = false;
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+    const declared = Number(request.headers?.["content-length"]);
+    if (Number.isFinite(declared) && declared > limit) {
+      fail(new HttpError(413, "request body is too large"));
+      return;
+    }
+    const chunks = [];
+    request.on("data", (chunk) => {
+      if (settled) return;
+      size += chunk.length;
+      if (size > limit) {
+        fail(new HttpError(413, "request body is too large"));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    request.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+    request.on("error", (error) => fail(error));
+  });
+}
+
+/**
+ * The settings write body: `{settings, revision}` and nothing else. The
+ * caller's revision is an optimistic-concurrency check, so a stale sidebar
+ * overwrite becomes 409 instead of silently replacing a newer choice.
+ */
+function readSettingsWrite(text) {
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    throw new HttpError(400, "body must be JSON");
+  }
+  if (!isPlainObject(body)) throw new HttpError(400, "body must be an object");
+  for (const key of Object.keys(body)) {
+    if (key !== "settings" && key !== "revision")
+      throw new HttpError(400, `unexpected parameter: ${key}`);
+  }
+  if (!isPlainObject(body.settings))
+    throw new HttpError(400, "settings must be an object");
+  if (typeof body.revision !== "string")
+    throw new HttpError(400, "revision must be a string");
+  if (body.revision.length > MAX_REVISION_CHARS)
+    throw new HttpError(400, "revision is too long");
+  if (
+    Buffer.byteLength(JSON.stringify(body.settings), "utf8") >
+    MAX_SETTINGS_BYTES
+  )
+    throw new HttpError(413, "settings are too large");
+  return { settings: body.settings, revision: body.revision };
+}
+
+/**
+ * The browser-side write guard. JSON parsing and a custom header are enough to
+ * force a CORS preflight, so a cross-site page cannot reach either POST route
+ * even before the Origin check runs.
+ */
+function requireSidebarWrite(request) {
+  const type = String(request.headers["content-type"] ?? "")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+  if (type !== "application/json")
+    throw new HttpError(415, "writes require application/json");
+  if (request.headers["x-global-pins"] !== "1")
+    throw new HttpError(403, "missing X-Global-Pins: 1");
+}
+
+/**
+ * The filtered search body: `{q, limit?, ids}`. `ids` is required and an empty
+ * array means "no session qualifies" — it is never treated as no filter, so a
+ * client that filtered everything out cannot receive the whole index.
+ */
+function readSearchRequest(text) {
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    throw new HttpError(400, "body must be JSON");
+  }
+  if (!isPlainObject(body)) throw new HttpError(400, "body must be an object");
+  for (const key of Object.keys(body)) {
+    if (key !== "q" && key !== "limit" && key !== "ids")
+      throw new HttpError(400, `unexpected parameter: ${key}`);
+  }
+  const query = body.q ?? "";
+  if (typeof query !== "string") throw new HttpError(400, "q must be a string");
+  if (query.length > MAX_QUERY_CHARS) throw new HttpError(400, "q is too long");
+  let limit = 20;
+  if (body.limit !== undefined) {
+    if (
+      !Number.isInteger(body.limit) ||
+      body.limit < 1 ||
+      body.limit > MAX_SEARCH_LIMIT
+    )
+      throw new HttpError(
+        400,
+        `limit must be an integer between 1 and ${MAX_SEARCH_LIMIT}`,
+      );
+    limit = body.limit;
+  }
+  const ids = body.ids;
+  if (!Array.isArray(ids))
+    throw new HttpError(400, "ids must be an array of session ids");
+  if (ids.length > MAX_SEARCH_IDS)
+    throw new HttpError(400, `ids must hold at most ${MAX_SEARCH_IDS} entries`);
+  for (const id of ids) {
+    if (typeof id !== "string" || id === "" || id.length > MAX_ID_CHARS)
+      throw new HttpError(
+        400,
+        `every id must be a non-empty string of at most ${MAX_ID_CHARS} characters`,
+      );
+  }
+  return { query, limit, ids };
+}
+
+function readSessionId(url) {
+  const id = url.searchParams.get("id") ?? "";
+  if (id === "") throw new HttpError(400, "id is required");
+  if (id.length > MAX_ID_CHARS) throw new HttpError(400, "id is too long");
+  return id;
+}
+
+function readOffset(url) {
+  const raw = url.searchParams.get("offset");
+  if (raw === null || raw === "") return 0;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0 || value > MAX_OFFSET)
+    throw new HttpError(400, "offset must be a non-negative integer");
+  return value;
+}
+
+function requireIndexMethod(index, name) {
+  if (typeof index?.[name] !== "function")
+    throw new HttpError(501, `${name} is not supported by this host`);
+  return index[name].bind(index);
+}
+
+/**
+ * Translate the store's typed failures into a status code and a body. A stale
+ * revision is 409 (the client reloads and retries), an invalid or oversized
+ * document is the client's 400/413, and a damaged or busy store is 5xx.
+ */
+function settingsFailure(error) {
+  if (!(error instanceof SettingsError)) return null;
+  switch (error.code) {
+    case "conflict":
+      return {
+        statusCode: 409,
+        error: "settings revision conflict",
+        revision: error.revision,
+      };
+    case "too-large":
+      return { statusCode: 413, error: "settings are too large" };
+    case "invalid":
+      return { statusCode: 400, error: "settings are not valid" };
+    case "corrupt":
+      return {
+        statusCode: 500,
+        error: "settings document is corrupt",
+        revision: error.revision,
+      };
+    case "locked":
+      return { statusCode: 503, error: "settings are busy; retry" };
+    default:
+      return null;
+  }
 }
 
 const fields = {
@@ -91,7 +334,7 @@ export function apply(ctx) {
     ctx.tools.register({
       name: "global_pins_manage",
       description:
-        "Pin, unpin, archive or restore a session; create or rename a workspace; rename a session. Pinning never changes workspace membership. Archive refuses running work rather than stopping it. Returns the committed result. Fork creates a child at the latest completed turn without automatic migration, navigation or title increment. Sorting is a browser-only view preference.",
+        "Pin, unpin, archive or restore a session; create or rename a workspace; rename a session. Pinning never changes workspace membership. Archive refuses running work rather than stopping it. Returns the committed result. Fork creates a child at the latest completed turn without automatic migration, navigation or title increment. Sorting is a local view preference.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -183,10 +426,14 @@ export function apply(ctx) {
     }),
   );
 
-  // Conversation index: keeps a copy of every stored session's user/assistant
-  // text so the search field can substring-match CJK phrases and archived
-  // sessions, which the built-in session-query index cannot.
-  const index = new SessionSearchIndex(ctx.sessionPersistence);
+  // Conversation index: keeps a copy of every stored session's title and
+  // user/assistant text so the search field can substring-match CJK phrases and
+  // archived sessions, which the built-in session-query index cannot. The copy
+  // is persisted in a user-private cache so a restart does not re-read every
+  // session log; nothing in it is searchable until persistence confirms it.
+  const index = new SessionSearchIndex(ctx.sessionPersistence, {
+    dir: searchCacheDir(),
+  });
   ctx.effect(() => {
     const controller = new AbortController();
     const first = setTimeout(
@@ -206,56 +453,206 @@ export function apply(ctx) {
     };
   });
 
+  const store = createSettingsStore();
+
+  const sendSearchResult = (response, state, found) => {
+    sendJson(response, 200, {
+      ok: true,
+      state: state.phase,
+      indexed: state.indexed,
+      total: state.total,
+      chars: state.chars,
+      error: state.error,
+      items: found.items,
+      hits: found.total,
+      truncated: found.truncated,
+    });
+  };
+
+  const handleSearch = (response, url) => {
+    const query = url.searchParams.get("q") ?? "";
+    const limit = Number(url.searchParams.get("limit") ?? "20");
+    const state = index.state;
+    const found = index.search(query, limit);
+    sendSearchResult(response, state, found);
+  };
+
+  const handleSearchWrite = async (request, response) => {
+    requireSidebarWrite(request);
+    const { query, limit, ids } = readSearchRequest(
+      await readBody(request, MAX_SEARCH_BODY_BYTES),
+    );
+    const state = index.state;
+    // An empty `ids` is a real filter that matches nothing; the index already
+    // treats a present-but-empty sessionIds set that way.
+    const found = index.search(query, limit, {
+      filter: { sessionIds: ids },
+    });
+    sendSearchResult(response, state, found);
+  };
+
+  const handleSettingsRead = async (response) => {
+    let current;
+    try {
+      current = await store.read();
+    } catch (error) {
+      const failure = settingsFailure(error);
+      if (!failure) throw error;
+      sendJson(response, failure.statusCode, {
+        ok: false,
+        error: failure.error,
+        ...(failure.revision === undefined
+          ? {}
+          : { revision: failure.revision }),
+      });
+      return;
+    }
+    if (!isPlainObject(current) || typeof current.revision !== "string")
+      throw new HttpError(500, "settings store returned an invalid document");
+    sendJson(response, 200, {
+      ok: true,
+      revision: current.revision,
+      settings: current.settings ?? null,
+    });
+  };
+
+  const handleSettingsWrite = async (request, response) => {
+    requireSidebarWrite(request);
+    const { settings, revision } = readSettingsWrite(
+      await readBody(request, MAX_BODY_BYTES),
+    );
+    let written;
+    try {
+      written = await store.write(settings, revision);
+    } catch (error) {
+      const failure = settingsFailure(error);
+      if (!failure) throw error;
+      sendJson(response, failure.statusCode, {
+        ok: false,
+        error: failure.error,
+        ...(failure.revision === undefined
+          ? {}
+          : { revision: failure.revision }),
+      });
+      return;
+    }
+    if (!isPlainObject(written) || typeof written.revision !== "string")
+      throw new HttpError(500, "settings store returned an invalid document");
+    sendJson(response, 200, {
+      ok: true,
+      revision: written.revision,
+      settings: isPlainObject(written.settings) ? written.settings : settings,
+    });
+  };
+
+  const handlePreview = (response, url) => {
+    const id = readSessionId(url);
+    const preview = requireIndexMethod(index, "preview")(id);
+    if (!preview) throw new HttpError(404, "session not found");
+    sendJson(response, 200, {
+      ok: true,
+      user: typeof preview.user === "string" ? preview.user : "",
+      assistant: typeof preview.assistant === "string" ? preview.assistant : "",
+    });
+  };
+
+  const handleContext = (response, url) => {
+    const id = readSessionId(url);
+    const query = url.searchParams.get("q") ?? "";
+    const offset = readOffset(url);
+    const found = requireIndexMethod(index, "context")(id, query, offset);
+    if (!found) throw new HttpError(404, "session not found");
+    sendJson(response, 200, {
+      ok: true,
+      messages: Array.isArray(found.messages) ? found.messages : [],
+      index: Number.isInteger(found.index) ? found.index : -1,
+      total: Number.isInteger(found.total) ? found.total : 0,
+      seq: Number.isInteger(found.seq) && found.seq >= 0 ? found.seq : null,
+    });
+  };
+
   ctx.effect(() =>
     ctx.webServer.register({
       kind: "exact",
       path: SEARCH_ENDPOINT,
-      handler: (request, response) => {
-        if (request.method !== "GET" && request.method !== "HEAD") {
-          response.writeHead(405, { allow: "GET, HEAD" });
-          response.end();
-          return;
-        }
-        if (!trustedLocalRequest(request)) {
-          sendJson(response, 403, {
-            ok: false,
-            error: "search endpoint accepts loopback same-origin requests only",
-          });
-          return;
-        }
-        let url;
+      handler: async (request, response) => {
         try {
-          url = new URL(request.url ?? "/", "http://localhost");
-        } catch {
-          sendJson(response, 400, {
-            ok: false,
-            error: "malformed request url",
-          });
-          return;
+          const method = request.method ?? "GET";
+          if (method !== "GET" && method !== "HEAD" && method !== "POST") {
+            sendStatus(response, 405, { allow: "GET, HEAD, POST" });
+            return;
+          }
+          if (!trustedLocalRequest(request)) {
+            sendJson(response, 403, {
+              ok: false,
+              error:
+                "search endpoint accepts loopback same-origin requests only",
+            });
+            return;
+          }
+          let url;
+          try {
+            url = new URL(request.url ?? "/", "http://localhost");
+          } catch {
+            sendJson(response, 400, {
+              ok: false,
+              error: "malformed request url",
+            });
+            return;
+          }
+          if (method === "HEAD") {
+            sendStatus(response, 200, {
+              "content-type": "application/json; charset=utf-8",
+              "cache-control": "no-store",
+            });
+            return;
+          }
+          if (method === "POST") {
+            const op = url.searchParams.get("op");
+            if (op === "settings") {
+              await handleSettingsWrite(request, response);
+              return;
+            }
+            if (op === "search") {
+              await handleSearchWrite(request, response);
+              return;
+            }
+            sendJson(response, 404, {
+              ok: false,
+              error: "unknown operation",
+            });
+            return;
+          }
+          switch (url.searchParams.get("op") ?? "search") {
+            case "search":
+              handleSearch(response, url);
+              return;
+            case "settings":
+              await handleSettingsRead(response);
+              return;
+            case "preview":
+              handlePreview(response, url);
+              return;
+            case "context":
+              handleContext(response, url);
+              return;
+            default:
+              sendJson(response, 400, {
+                ok: false,
+                error: "unknown operation",
+              });
+          }
+        } catch (error) {
+          if (response.writableEnded) return;
+          if (error instanceof HttpError) {
+            sendJson(response, error.statusCode, {
+              ok: false,
+              error: error.message,
+            });
+            return;
+          }
+          sendJson(response, 500, { ok: false, error: "internal error" });
         }
-        const query = url.searchParams.get("q") ?? "";
-        const limit = Number(url.searchParams.get("limit") ?? "20");
-        const state = index.state;
-        const found = index.search(query, limit);
-        if (request.method === "HEAD") {
-          response.writeHead(200, {
-            "content-type": "application/json; charset=utf-8",
-            "cache-control": "no-store",
-          });
-          response.end();
-          return;
-        }
-        sendJson(response, 200, {
-          ok: true,
-          state: state.phase,
-          indexed: state.indexed,
-          total: state.total,
-          chars: state.chars,
-          error: state.error,
-          items: found.items,
-          hits: found.total,
-          truncated: found.truncated,
-        });
       },
     }),
   );

@@ -2,14 +2,156 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
+import { SessionSearchIndex } from "../search.js";
+
+const addWorkspaceButton = (f) =>
+  f.find((n) => n.props.className === "gp-action");
+const hasWorkspaceForm = (f) =>
+  f.nodes().some((n) => n.type === "form" && n.props.className === "gp-menu");
+
+test("Add workspace uses the desktop chooser once and opens the picked folder", async () => {
+  const calls = [];
+  const f = setup({
+    desktopPicker: {
+      pick: async () => {
+        calls.push("desktop");
+        return "/tmp/我的 项目";
+      },
+    },
+    hostPicker: async () => calls.push("host"),
+    workspaceCreated: (path) => calls.push(path),
+    workspaceOpened: (id) => calls.push(id),
+  });
+  try {
+    const click = addWorkspaceButton(f).props.onClick;
+    await Promise.all([click(), click()]);
+    f.render();
+    assert.deepEqual(calls, ["desktop", "/tmp/我的 项目", "picked"]);
+    assert.equal(hasWorkspaceForm(f), false);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("Add workspace respects a canceled Host picker and allows retry", async () => {
+  const created = [];
+  let picks = 0;
+  const f = setup({
+    hostPicker: async () => (++picks === 1 ? null : "/tmp/project"),
+    workspaceCreated: (path) => created.push(path),
+  });
+  try {
+    await addWorkspaceButton(f).props.onClick();
+    f.render();
+    assert.equal(hasWorkspaceForm(f), false);
+    assert.deepEqual(created, []);
+    await addWorkspaceButton(f).props.onClick();
+    assert.deepEqual(created, ["/tmp/project"]);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("Add workspace falls back to manual input only when unavailable or failed", async () => {
+  for (const allowPicker of [false, true]) {
+    let picks = 0;
+    const f = setup({
+      allowPicker,
+      desktopPicker: {
+        pick: async () => {
+          picks++;
+          throw new Error("chooser unavailable");
+        },
+      },
+    });
+    try {
+      await addWorkspaceButton(f).props.onClick();
+      f.render();
+      assert.equal(picks, Number(allowPicker));
+      assert.equal(hasWorkspaceForm(f), true);
+      assert.equal(
+        f.nodes().some((n) => n.props.role === "alert"),
+        allowPicker,
+      );
+    } finally {
+      f.dispose();
+    }
+  }
+});
+
+test("local index integration: title and body filters overlap without duplicates", async () => {
+  const docs = [
+    ["exact", "索引 重建", "无关正文"],
+    ["both", "讨论索引 重建", "再次索引 重建"],
+    ["phrase", "旧笔记", "需要索引 重建"],
+    ["apart", "新笔记", "索引" + "其他内容".repeat(80) + "重建"],
+  ];
+  const index = new SessionSearchIndex({
+    list: async () =>
+      docs.map(([id]) => ({ header: { id }, revision: "1", eventCount: 2 })),
+    open: async (id) => ({
+      read: async () => {
+        const i = docs.findIndex(([key]) => key === id);
+        const [, title, text] = docs[i];
+        return {
+          events: [
+            { type: "session/title", data: { title } },
+            {
+              type: "user/message",
+              time: i + 1,
+              data: { role: "user", content: [{ type: "text", text }] },
+            },
+          ],
+        };
+      },
+    }),
+  });
+  await index.refresh();
+  const f = setup({
+    ids: docs.map(([id]) => id),
+    pinned: [],
+    search: async (q) => index.search(q),
+  });
+  try {
+    for (const [id, title] of docs) f.list.byId[id].title = title;
+    openFind(f);
+    findInput(f).props.onChange({ target: { value: "索引 重建" } });
+    f.render();
+    await wait(SEARCH_WAIT);
+    await settle(f);
+    const ids = () => findRows(f).map((row) => row.props.key);
+    assert.deepEqual(ids(), ["exact", "both", "phrase", "apart"]);
+    const select = (name) => {
+      f.find(
+        (n) => n.props.className === "gp-find-tab" && n.children[0] === name,
+      ).props.onClick();
+      f.render();
+    };
+    select("tabSessions");
+    assert.deepEqual(ids(), ["exact", "both"]);
+    select("tabContent");
+    assert.deepEqual(ids().sort(), ["apart", "both", "phrase"]);
+    const selected = ids()[0];
+    findDialog(f).props.onKeyDown({ key: "Enter", preventDefault() {} });
+    assert.deepEqual(f.openCalls, [selected]);
+  } finally {
+    f.dispose();
+  }
+});
 
 // Hook/event unit harness only: no DOM, layout, browser or visual assertions.
 const KEY = "local.global-pins.v1";
 function setup({
   ids = ["a", "b", "new"],
+  settingsEndpoint,
   pinned = ["a", "b"],
   order = ids,
   locale,
+  desktopPicker,
+  hostPicker,
+  allowPicker = true,
+  workspaceCreated = () => {},
+  workspaceOpened = () => {},
   rename = async () => ({ ok: true }),
   search = async () => ({ state: "ready", items: [], truncated: false }),
   archive = null,
@@ -66,6 +208,16 @@ function setup({
   const searchCalls = [];
   const fetchStub = async (url, options = {}) => {
     const target = new URL(String(url), "http://127.0.0.1");
+    if (target.searchParams.get("op") === "settings") {
+      const payload = settingsEndpoint
+        ? await settingsEndpoint(options)
+        : { ok: true, revision: "demo", settings: null };
+      return {
+        ok: payload.ok,
+        status: payload.status ?? 200,
+        json: async () => payload,
+      };
+    }
     const query = target.searchParams.get("q") ?? "";
     searchCalls.push({ query, signal: options?.signal });
     const answer = (await search(query, options?.signal)) || {};
@@ -98,6 +250,7 @@ function setup({
   };
   const sandbox = {
     window: {
+      __DSH_DIRECTORY_PICKER__: desktopPicker,
       __ModuleLoader__: {
         load(entry) {
           plugin = entry.factory(() => React);
@@ -142,11 +295,18 @@ function setup({
     openCalls = [];
   const services = {
     uiWorkspace: {
+      pickDirectory: hostPicker,
+      openWorkspace: workspaceOpened,
       openSession: (id) => openCalls.push(id),
       startSession: () => {},
     },
     sessions: {},
-    workspaces: {},
+    workspaces: {
+      create: async ({ path }) => {
+        workspaceCreated(path);
+        return { workspaceId: "picked" };
+      },
+    },
     remote: new Proxy(
       {},
       {
@@ -232,6 +392,8 @@ function setup({
   let statuses = new Map();
   const props = {
     wide: true,
+    useRemoteAccess: (action) =>
+      allowPicker && action === "directoryPicker/pick",
     t: (key) => (locale ? messages[locale][key] : key),
     useSessions: (select) => select(list),
     useWorkspaces: (select) => select(ws),
@@ -281,9 +443,8 @@ function setup({
     find(
       (n) =>
         n.props.className === "gp-row" &&
-        n.children.some(
-          (c) => c?.props?.className === "gp-title" && c.props.title === id,
-        ),
+        n.props["data-session"] === id &&
+        n.children.some((c) => c?.props?.className === "gp-title"),
     );
   function dragBefore(id, target) {
     row(id).props.onDragStart({ dataTransfer: { setData() {} } });
@@ -379,6 +540,148 @@ test("completion unread dot follows status updates in pinned and ordinary rows",
   }
 });
 
+test("opening with a default disk document migrates the existing manual layout", async () => {
+  const writes = [];
+  const f = setup({
+    settingsEndpoint: async (options) => {
+      if (options.body) writes.push(JSON.parse(options.body));
+      return {
+        ok: true,
+        settings: { mode: "recent", orders: {}, tab: "pins" },
+        revision: "v1",
+      };
+    },
+  });
+  try {
+    await settle(f);
+    assert.equal(f.saved().mode, "manual");
+    assert.deepEqual(writes[0].settings.orders.pins, ["a", "b"]);
+    assert.equal(writes.length, 1);
+  } finally {
+    f.dispose();
+  }
+});
+test("a fold during hydration keeps remote project preferences and unrelated folds", async () => {
+  const writes = [];
+  const f = setup({
+    settingsEndpoint: async (options) => {
+      if (options.body) writes.push(JSON.parse(options.body));
+      return {
+        ok: true,
+        revision: "v1",
+        settings: {
+          mode: "recent",
+          orders: {},
+          projects: { w: "Work" },
+          fold: { elsewhere: true },
+        },
+      };
+    },
+  });
+  try {
+    f.find((n) => n.props.className === "gp-workspace-toggle").props.onClick();
+    await settle(f);
+    assert.deepEqual(f.saved().fold, { w: true, elsewhere: true });
+    assert.deepEqual(writes[0].settings.projects, { w: "Work" });
+    assert.equal(writes[0].revision, "v1");
+  } finally {
+    f.dispose();
+  }
+});
+test("a 409 never overwrites another window, even when retry is clicked", async () => {
+  const writes = [];
+  const f = setup({
+    settingsEndpoint: async (options) => {
+      if (!options.body)
+        return {
+          ok: true,
+          revision: "r1",
+          settings: { mode: "hybrid", orders: {} },
+        };
+      writes.push(JSON.parse(options.body));
+      return { ok: false, status: 409, error: "conflict", revision: "r2" };
+    },
+  });
+  try {
+    await settle(f);
+    f.tab("recent");
+    await settle(f);
+    assert.equal(writes.length, 1);
+    f.find((n) => n.children.includes("retrySave")).props.onClick();
+    await settle(f);
+    assert.deepEqual(
+      writes.map((w) => w.revision),
+      ["r1", "r1"],
+    );
+    assert.equal(f.saved().tab, "recent");
+  } finally {
+    f.dispose();
+  }
+});
+test("a failed settings write does not disable future saves", async () => {
+  const writes = [];
+  const f = setup({
+    settingsEndpoint: async (options) => {
+      if (!options.body)
+        return {
+          ok: true,
+          revision: "r1",
+          settings: { mode: "hybrid", orders: {} },
+        };
+      writes.push(JSON.parse(options.body));
+      return writes.length === 1
+        ? { ok: false, status: 500, error: "offline" }
+        : { ok: true, revision: "r2" };
+    },
+  });
+  try {
+    await settle(f);
+    f.tab("recent");
+    await settle(f);
+    f.tab("pins");
+    await settle(f);
+    assert.deepEqual(
+      writes.map((w) => w.settings.tab),
+      ["recent", "pins"],
+    );
+    assert.ok(!f.nodes().some((n) => n.children.includes("retrySave")));
+  } finally {
+    f.dispose();
+  }
+});
+test("live interactions replace the spinner and failed completion never looks successful", () => {
+  const f = setup({ locale: "zh" });
+  try {
+    for (const [kind, label] of [
+      ["approval", "等待审批"],
+      ["question", "等待回答"],
+      ["plan-review", "等待确认计划"],
+    ]) {
+      f.publishStatuses([
+        [
+          "a",
+          {
+            pendingInteraction: { kind },
+            running: true,
+            completionUnread: true,
+          },
+        ],
+      ]);
+      const labels = f.nodes(f.row("a")).map((n) => n.props["aria-label"]);
+      assert.ok(labels.includes(label));
+      assert.ok(!labels.includes("运行中"));
+    }
+    f.publishStatuses([
+      ["a", { running: false, completionUnread: true, completionFailed: true }],
+    ]);
+    assert.ok(f.nodes(f.row("a")).some((n) => n.props.title === "执行失败"));
+    assert.ok(
+      !f.nodes(f.row("a")).some((n) => n.props.className === "gp-completed"),
+    );
+  } finally {
+    f.dispose();
+  }
+});
 test("running status takes priority over unread and falls back to the summary", () => {
   const f = setup({ ids: ["a", "b"], pinned: ["a"] });
   const dot = (id) =>
@@ -508,7 +811,11 @@ test("ellipsis sorting options preserve mode switching and dismiss", () => {
     assert.equal(popup.open, false);
     assert.equal(selectedFocus, 1);
     choose("recent");
-    assert.deepEqual(f.saved(), { mode: "recent", tab: "pins", orders: {} });
+    assert.deepEqual(f.saved(), {
+      mode: "recent",
+      tab: "pins",
+      orders: before.orders,
+    });
     assert.equal(
       f.find(
         (n) => n.type === "button" && n.props.key === "recent" && !n.props.role,
@@ -581,7 +888,7 @@ test("pin snapshot arriving before reply preserves requested drag position", asy
   }
 });
 
-test("move up uses visible ordinary neighbor across hidden pinned member", async () => {
+test("moving up one slot includes pinned neighbors in their home workspace", async () => {
   const f = setup({ ids: ["a", "pin", "b"], pinned: ["pin"] });
   try {
     openRowMenu(f, "b");
@@ -591,11 +898,8 @@ test("move up uses visible ordinary neighbor across hidden pinned member", async
     await Promise.resolve();
     await Promise.resolve();
     f.render();
-    assert.deepEqual(f.saved().orders.w, ["b", "a", "pin"]);
-    assert.deepEqual(
-      f.saved().orders.w.filter((id) => id !== "pin"),
-      ["b", "a"],
-    );
+    assert.deepEqual(f.saved().orders.w, ["a", "b", "pin"]);
+    assert.deepEqual(f.saved().orders.pins, ["pin"]);
   } finally {
     f.dispose();
   }
@@ -626,7 +930,7 @@ const settle = async (f) => {
   f.render();
 };
 
-test("row halves indicate exact before/after position and preserve hidden members", async () => {
+test("row halves insert next to exact visible target including pinned members", async () => {
   const f = setup({ ids: ["a", "hidden", "b", "c"], pinned: ["hidden"] });
   try {
     start(f, "c");
@@ -634,7 +938,7 @@ test("row halves indicate exact before/after position and preserve hidden member
     assert.equal(f.row("a").props["data-drop"], "after");
     f.row("a").props.onDrop(dragEvent(true));
     await settle(f);
-    assert.deepEqual(f.saved().orders.w, ["a", "hidden", "c", "b"]);
+    assert.deepEqual(f.saved().orders.w, ["a", "c", "hidden", "b"]);
     assert.equal(marker(f).length, 0);
     start(f, "c");
     hoverRow(f, "a");
@@ -1135,7 +1439,12 @@ test("menu keyboard navigation and focus-out dismissal stay within owned menu", 
   }
 });
 
-const findDialog = (f) => f.find((n) => n.props.role === "dialog");
+const findDialog = (f) =>
+  f.find(
+    (n) =>
+      n.type === "dialog" &&
+      String(n.props.className || "").includes("gp-find"),
+  );
 const findInput = (f) =>
   f.find((n) => n.props["aria-controls"] === "gp-find-results");
 const findRows = (f) => f.nodes().filter((n) => n.props.role === "option");
@@ -1155,12 +1464,22 @@ test("pinned header opens the search overlay and Escape restores focus", () => {
     trigger.props.ref.current = { focus: () => focused++ };
     openFind(f);
     const dialog = findDialog(f);
-    assert.equal(dialog.props["aria-modal"], "true");
+    assert.equal(dialog.type, "dialog");
+    assert.equal(
+      dialog.props.role,
+      undefined,
+      "native modal supplies the dialog role",
+    );
+    assert.equal(
+      dialog.props["aria-modal"],
+      undefined,
+      "native modal supplies aria-modal",
+    );
     assert.equal(findInput(f).props.placeholder, "searchPlaceholder");
-    dialog.props.onKeyDown(keyEvent("Escape"));
+    dialog.props.onCancel({ preventDefault() {} });
     f.render();
     assert.equal(
-      f.nodes().some((n) => n.props.role === "dialog"),
+      f.nodes().some((n) => n.type === "dialog"),
       false,
     );
     assert.equal(focused, 1);
@@ -1292,8 +1611,12 @@ test("search tabs split chats, workspaces and content with their own counts", as
       [4, 0, 3, 1],
       "every tab counts the rows it would show",
     );
-    assert.deepEqual(rowsOf(), ["a", "b", "c", "z"], "All stacks work first");
-    assert.deepEqual(headers(), ["groupWorkspaces", "groupContent"]);
+    assert.deepEqual(
+      rowsOf(),
+      ["z", "a", "b", "c"],
+      "All stacks message matches before workspace-only matches",
+    );
+    assert.deepEqual(headers(), ["groupContent", "groupWorkspaces"]);
 
     tab("tabSessions").props.onClick();
     f.render();
@@ -1317,7 +1640,7 @@ test("search tabs split chats, workspaces and content with their own counts", as
       .find((n) => n.props.className === "gp-find-snippet");
     const mark = snippet.children.find((child) => child?.type === "mark");
     assert.equal(mark.children.join(""), "work", "the query term is marked");
-    f.find((n) => n.props.className === "gp-find-panel").props.onKeyDown({
+    findDialog(f).props.onKeyDown({
       key: "Enter",
       preventDefault() {},
     });
@@ -1331,6 +1654,290 @@ test("search tabs split chats, workspaces and content with their own counts", as
       tab("tabAll").props["aria-selected"],
       true,
       "arrow keys cycle the category tabs",
+    );
+  } finally {
+    f.dispose();
+  }
+});
+
+test("search keeps title and body hits in their own tabs but only once in All", async () => {
+  const f = setup({
+    ids: ["a", "b", "c", "d"],
+    pinned: [],
+    search: async () => ({
+      state: "ready",
+      items: [
+        { sessionId: "a", match: "both", snippet: "alpha body" },
+        { sessionId: "b", match: "body", snippet: "alpha in body" },
+        { sessionId: "c", match: "mixed", snippet: "alpha mixed" },
+        { sessionId: "d", match: "title", snippet: "unrelated body" },
+        {
+          sessionId: "e",
+          match: "title",
+          title: "Alpha remote",
+          cwd: "/tmp/remote",
+        },
+      ],
+      truncated: false,
+    }),
+  });
+  try {
+    Object.assign(f.list.byId.a, { title: "Alpha plan" });
+    Object.assign(f.list.byId.b, { title: "Budget" });
+    Object.assign(f.list.byId.c, { title: "Meeting" });
+    Object.assign(f.list.byId.d, { title: "Alpha archive" });
+    openFind(f);
+    findInput(f).props.onChange({ target: { value: "alpha" } });
+    f.render();
+    await wait(SEARCH_WAIT);
+    await settle(f);
+    const keys = () => findRows(f).map((n) => n.props.key);
+    const row = (id) => findRows(f).find((n) => n.props.key === id);
+    const snippet = (id) =>
+      f.nodes(row(id)).find((n) => n.props.className === "gp-find-snippet");
+    const snippetText = (id) => {
+      const node = snippet(id);
+      return node
+        ? node.children
+            .map((child) =>
+              typeof child === "string" ? child : child.children.join(""),
+            )
+            .join("")
+        : undefined;
+    };
+    const badge = (id) =>
+      f.nodes(row(id)).find((n) => n.props.className === "gp-find-badge").props[
+        "data-match"
+      ];
+    const tab = (label) =>
+      f.find(
+        (n) => n.props.className === "gp-find-tab" && n.children[0] === label,
+      );
+    const count = (label) =>
+      Number(
+        tab(label).children.find(
+          (child) => child?.props?.className === "gp-find-count",
+        ).children[0],
+      );
+    const headers = () =>
+      f
+        .nodes()
+        .filter((n) => n.props.className === "gp-find-group")
+        .map((n) => n.children[0]);
+    assert.deepEqual(
+      keys(),
+      ["a", "e", "d", "b", "c"],
+      "All keeps one row per session, titles first and bodies before workspaces",
+    );
+    assert.equal(new Set(keys()).size, 5, "title+body hits are not duplicated");
+    assert.deepEqual(
+      ["tabAll", "tabSessions", "tabWorkspaces", "tabContent"].map(count),
+      [5, 3, 0, 3],
+      "each tab counts its own field matches",
+    );
+    assert.deepEqual(headers(), ["groupSessions", "groupContent"]);
+    assert.equal(snippetText("a"), "alpha body");
+    assert.equal(snippetText("b"), "alpha in body");
+    assert.equal(
+      snippet("d"),
+      undefined,
+      "a title-only hit never shows an unrelated body snippet",
+    );
+    assert.deepEqual(
+      [badge("a"), badge("b"), badge("d"), badge("e")],
+      ["matchBoth", "matchBody", "matchTitle", "matchTitle"],
+    );
+
+    tab("tabSessions").props.onClick();
+    f.render();
+    assert.deepEqual(keys(), ["a", "e", "d"]);
+    tab("tabContent").props.onClick();
+    f.render();
+    assert.deepEqual(keys(), ["a", "b", "c"]);
+    tab("tabWorkspaces").props.onClick();
+    f.render();
+    assert.deepEqual(keys(), [], "workspace-only matches stay out of bodies");
+  } finally {
+    f.dispose();
+  }
+});
+
+test("search ranks normalized multi-word title matches", async () => {
+  const f = setup({
+    ids: ["a", "b", "c", "d"],
+    pinned: [],
+    search: async () => ({ state: "ready", items: [], truncated: false }),
+  });
+  try {
+    Object.assign(f.list.byId.a, { title: "Alpha Release" });
+    Object.assign(f.list.byId.b, { title: "Release alpha" });
+    Object.assign(f.list.byId.c, { title: "Alpha Release Notes" });
+    Object.assign(f.list.byId.d, { title: "Release plan for alpha" });
+    openFind(f);
+    findInput(f).props.onChange({ target: { value: "Alpha   Release!" } });
+    f.render();
+    await wait(SEARCH_WAIT);
+    await settle(f);
+    assert.deepEqual(
+      findRows(f).map((n) => n.props.key),
+      ["a", "c", "b", "d"],
+      "exact phrase, then prefix, then looser term hits; casing and spacing fold",
+    );
+  } finally {
+    f.dispose();
+  }
+});
+
+test("search ignores Enter while an IME composition is active", async () => {
+  const f = setup({
+    ids: ["a"],
+    pinned: [],
+    search: async () => ({ state: "ready", items: [], truncated: false }),
+  });
+  try {
+    f.list.byId.a.title = "Alpha";
+    openFind(f);
+    findInput(f).props.onChange({ target: { value: "alp" } });
+    f.render();
+    await wait(SEARCH_WAIT);
+    await settle(f);
+    const panel = () => findDialog(f);
+    let prevented = 0;
+    panel().props.onKeyDown({
+      key: "Enter",
+      isComposing: true,
+      preventDefault() {
+        prevented += 1;
+      },
+    });
+    f.render();
+    assert.equal(prevented, 0, "the IME confirm key is not cancelled");
+    assert.deepEqual(
+      f.openCalls,
+      [],
+      "the IME confirm key must not open a row",
+    );
+    findInput(f).props.onCompositionStart();
+    panel().props.onKeyDown(keyEvent("Enter"));
+    f.render();
+    assert.deepEqual(
+      f.openCalls,
+      [],
+      "a tracked composition also blocks Enter",
+    );
+    findInput(f).props.onCompositionEnd();
+    panel().props.onKeyDown(keyEvent("Enter"));
+    f.render();
+    assert.deepEqual(f.openCalls, ["a"]);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("palette Enter leaves tabs, buttons and checkboxes to their own keys", async () => {
+  const f = setup({
+    ids: ["a"],
+    pinned: [],
+    search: async () => ({ state: "ready", items: [], truncated: false }),
+  });
+  try {
+    f.list.byId.a.title = "Alpha";
+    openFind(f);
+    findInput(f).props.onChange({ target: { value: "alp" } });
+    f.render();
+    await wait(SEARCH_WAIT);
+    await settle(f);
+    let prevented = 0;
+    const event = (key, target) => ({
+      key,
+      target,
+      preventDefault() {
+        prevented += 1;
+      },
+      stopPropagation() {},
+    });
+    const dialog = findDialog(f);
+    dialog.props.onKeyDown(
+      event("Enter", { tagName: "BUTTON", type: "button" }),
+    );
+    assert.equal(prevented, 0, "a button keeps its Enter activation");
+    assert.deepEqual(f.openCalls, [], "no result opens from a button");
+    dialog.props.onKeyDown(
+      event("Enter", { tagName: "INPUT", type: "checkbox" }),
+    );
+    assert.equal(prevented, 0, "the archive checkbox keeps its Enter toggle");
+    dialog.props.onKeyDown(
+      event("ArrowDown", {
+        tagName: "BUTTON",
+        type: "button",
+        closest: (selector) => (String(selector).includes("tab") ? {} : null),
+      }),
+    );
+    assert.equal(prevented, 0, "tab arrow navigation is not intercepted");
+    dialog.props.onKeyDown(event("Enter", undefined));
+    assert.deepEqual(f.openCalls, ["a"], "panel-level Enter still opens a row");
+  } finally {
+    f.dispose();
+  }
+});
+
+test("search uses a native modal dialog and releases it on close", () => {
+  const f = setup({ ids: ["a"], pinned: [] });
+  try {
+    openFind(f);
+    const dialog = findDialog(f);
+    assert.equal(dialog.type, "dialog", "the palette is a native dialog");
+    let shown = 0,
+      closed = 0;
+    dialog.props.ref.current = {
+      open: false,
+      showModal() {
+        shown += 1;
+        this.open = true;
+      },
+      close() {
+        closed += 1;
+        this.open = false;
+      },
+      setAttribute() {},
+    };
+    findDialog(f).props.onCancel({ preventDefault() {} });
+    f.render();
+    openFind(f);
+    f.render();
+    assert.equal(shown, 1, "reopening asks the browser for a modal");
+    findDialog(f).props.onCancel({ preventDefault() {} });
+    f.render();
+    assert.equal(closed, 1, "closing releases the modal and restores focus");
+  } finally {
+    f.dispose();
+  }
+});
+
+test("search invites a first query and keeps its scope to titles and messages", () => {
+  const f = setup({ ids: ["a"], pinned: [], locale: "en" });
+  try {
+    openFind(f);
+    const empty = f.find((n) => n.props.className === "gp-find-empty");
+    const copy = text(empty);
+    assert.match(copy, /titles/i);
+    assert.match(copy, /message/i);
+    assert.doesNotMatch(copy, /command|tool call/i);
+    assert.equal(
+      f.nodes().some((n) => n.props.className === "gp-find-clear"),
+      false,
+      "no clear button before anything is typed",
+    );
+    findInput(f).props.onChange({ target: { value: "alp" } });
+    f.render();
+    const clear = f.find((n) => n.props.className === "gp-find-clear");
+    assert.equal(clear.props["aria-label"], "Clear search");
+    clear.props.onClick();
+    f.render();
+    assert.equal(findInput(f).props.value, "");
+    assert.ok(
+      f.nodes().some((n) => n.props.className === "gp-find-empty"),
+      "clearing the query returns to the invitation state",
     );
   } finally {
     f.dispose();
@@ -1359,7 +1966,7 @@ test("Enter opens the highlighted result and closes the overlay", async () => {
     assert.equal(f.openCalls.length, 1);
     assert.equal(f.openCalls[0], "g");
     assert.equal(
-      f.nodes().some((n) => n.props.role === "dialog"),
+      f.nodes().some((n) => n.type === "dialog"),
       false,
     );
   } finally {
@@ -1518,7 +2125,7 @@ test("search trigger and group collapse are disabled while renaming", () => {
     trigger.props.onClick();
     f.render();
     assert.equal(
-      f.nodes().some((n) => n.props.role === "dialog"),
+      f.nodes().some((n) => n.type === "dialog"),
       false,
     );
     const group = f.find(
@@ -1600,7 +2207,7 @@ test("closing the overlay aborts the in-flight request", async () => {
     await wait(SEARCH_WAIT);
     assert.equal(f.searchCalls.length, 1);
     assert.equal(signal.aborted, false);
-    findDialog(f).props.onKeyDown(keyEvent("Escape"));
+    findDialog(f).props.onCancel({ preventDefault() {} });
     f.render();
     assert.equal(signal.aborted, true);
   } finally {
@@ -1616,25 +2223,14 @@ test("running rows show an animated spinner instead of a title glyph", () => {
       css,
       /\.gp-row\[data-running=true\] \.gp-spin\{display:inline-flex\}/,
     );
-    assert.match(
-      css,
-      /\.gp-row\[data-running=true\] \.gp-row-actions\{display:none\}/,
+    assert.doesNotMatch(css, /\.gp-row-actions\{display:none/);
+    assert.ok(
+      css.includes(
+        ".gp-row[data-running=true]:is(:hover,:focus-within) .gp-spin{visibility:hidden}",
+      ),
     );
-    assert.match(
-      css,
-      /\.gp-row\[data-running=true\]:hover \.gp-row-actions[^{]*\{display:inline-flex\}/,
-    );
-    assert.match(
-      css,
-      /\.gp-row\[data-running=true\]:focus-within \.gp-spin\{display:none\}/,
-    );
-    assert.match(
-      css,
-      /\.gp-row\[data-running=true\]:focus-within \.gp-row-actions\{display:inline-flex\}/,
-    );
-    assert.match(
-      css,
-      /\.gp-row\[data-running=true\]:hover \.gp-spin,[^{]*\{display:none\}/,
+    assert.ok(
+      css.includes(".gp-row .gp-row-actions{opacity:0;pointer-events:none}"),
     );
     assert.match(css, /\.gp-actions\{[^}]*min-width:48px\}/);
     assert.match(
@@ -1720,7 +2316,17 @@ test("rows drop the ellipsis button but keep the right-click menu", () => {
       .nodes(f.find((n) => n.props.role === "menu"))
       .filter((n) => n.props.role === "menuitem")
       .map((n) => n.children[0]);
-    assert.deepEqual(items, ["rename", "fork", "archive", "up", "down"]);
+    assert.deepEqual(items, [
+      "rename",
+      "fork",
+      "archive",
+      "up",
+      "down",
+      "alias",
+      "project",
+      "select",
+      "lock",
+    ]);
   } finally {
     f.dispose();
   }
@@ -1730,10 +2336,7 @@ test("row hover covers title and all actions without a title-only patch", () => 
   const f = setup();
   try {
     const css = f.find((n) => n.type === "style").children.join("");
-    assert.match(
-      css,
-      /\.gp-row:hover[^{}]*\{background:var\(--dsw-alias-bg-layer-2\)\}/,
-    );
+    assert.match(css, /\.gp-row:hover[^{}]*\{background:var\(--gp-hover\)\}/);
     assert.match(css, /\.gp \.gp-title:hover\{background:transparent\}/);
   } finally {
     f.dispose();
@@ -1757,17 +2360,53 @@ test("the locator stays disabled until a row is the current session", () => {
   }
 });
 
+test("workspace titles toggle one group and collapse all leaves pins visible", () => {
+  const f = setup({ ids: ["a", "b", "c"], pinned: ["a"] });
+  try {
+    f.ws.items[0].sessionIds = ["a", "b"];
+    f.ws.items.push({
+      workspaceId: "other",
+      title: "Other",
+      sessionIds: ["c"],
+    });
+    f.render();
+    const visible = () =>
+      f
+        .nodes()
+        .map((n) => n.props["data-session"])
+        .filter(Boolean);
+    const toggle = () =>
+      f.find(
+        (n) =>
+          n.type === "button" &&
+          text(n).includes("Workspace") &&
+          n.props["aria-expanded"] !== undefined,
+      );
+    const all = () => f.find((n) => n.props.className === "gp-fold-all");
+    assert.deepEqual(visible(), ["a", "a", "b", "c"]);
+    toggle().props.onClick();
+    f.render();
+    assert.deepEqual(visible(), ["a", "c"]);
+    assert.equal(toggle().props["aria-expanded"], false);
+    all().props.onClick();
+    f.render();
+    assert.deepEqual(visible(), ["a"]);
+    all().props.onClick();
+    f.render();
+    assert.deepEqual(visible(), ["a", "a", "b", "c"]);
+  } finally {
+    f.dispose();
+  }
+});
+
 test("locating expands the collapsed workspace holding the current session", () => {
   const f = setup({ ids: ["a", "b"], pinned: [] });
   const workspaceToggle = () =>
-    f
-      .nodes()
-      .find(
-        (n) =>
-          String(n.props.className ?? "").includes("gp-header") &&
-          n.children.some((c) => c?.children?.[0] === "Workspace"),
-      )
-      .children.find((c) => c?.props?.["aria-expanded"] !== undefined);
+    f.find(
+      (n) =>
+        n.props.className === "gp-workspace-toggle" &&
+        n.props.title === "Workspace",
+    );
   try {
     f.list.byId.b.retainedBy.mainView = 1;
     f.render();
@@ -1841,10 +2480,21 @@ test("pinned rows get their own container and the list uses a compact scale", ()
   try {
     const css = f.find((n) => n.type === "style").children.join("");
     assert.match(css, /\.gp\{font-size:13px\}/);
-    assert.match(css, /\.gp-row\{min-height:32px\}/);
+    assert.match(css, /\.gp-row\{[^}]*min-height:32px/);
+    assert.match(css, /\.gp-header\{[^}]*background:transparent;border:0/);
+    assert.match(css, /--gp-ink:var\(--dsw-alias-label-primary,CanvasText\)/);
     assert.match(
       css,
-      /\.gp-header\{[^}]*background:var\(--dsw-alias-bg-layer-1\)[^}]*border:1px solid var\(--dsw-alias-border-l2\)/,
+      /--gp-selected:color-mix\(in oklab,var\(--gp-ink\) 10%,transparent\)/,
+    );
+    assert.match(
+      css,
+      /\.gp-tab\[aria-selected=true\]::after\{[^}]*border-bottom:2px solid/,
+    );
+    assert.match(css, /@media \(hover:hover\) and \(pointer:fine\)/);
+    assert.match(
+      css,
+      /:is\(:hover,:focus-within\) \.gp-row-actions\{opacity:1;pointer-events:auto/,
     );
     assert.match(css, /\.gp-locate\{[^}]*width:26px;height:26px/);
     assert.match(css, /@keyframes gp-flash\{/);
@@ -1863,13 +2513,16 @@ test("pinned rows get their own container and the list uses a compact scale", ()
   }
 });
 
-test("conversations from the last three days live behind the Recent tab", () => {
+test("Recent includes seven local calendar days without removing home rows", () => {
   const f = setup({ ids: ["a", "b", "c", "d"], pinned: [] });
   try {
     const now = Date.now();
     // Boundaries come from the window itself, so the case means the same thing
     // on every weekday instead of only when "4 days ago" misses the window.
-    const start = f.test.recentWindowStart(now).getTime();
+    const boundary = new Date(now);
+    boundary.setHours(0, 0, 0, 0);
+    boundary.setDate(boundary.getDate() - 6);
+    const start = boundary.getTime();
     f.list.byId.a.updatedAt = now - 1000;
     f.list.byId.b.updatedAt = now;
     f.list.byId.c.updatedAt = start - 1000;
@@ -1893,14 +2546,21 @@ test("conversations from the last three days live behind the Recent tab", () => 
     const recent = f.find((n) => n.props.className === "gp-group gp-recent");
     assert.deepEqual(rows(recent), ["b", "a", "d"]);
     const workspace = f.find((n) => n.props.className === "gp-group");
-    assert.deepEqual(rows(workspace), ["c"]);
+    assert.deepEqual(rows(workspace), ["a", "b", "c", "d"]);
     assert.equal(f.row("a").props.draggable, false);
     openRowMenu(f, "a");
     const actions = f
       .nodes(f.find((n) => n.props.role === "menu"))
       .filter((n) => n.props.role === "menuitem")
       .map((n) => n.children[0]);
-    assert.deepEqual(actions, ["rename", "fork", "archive"]);
+    assert.deepEqual(actions, [
+      "rename",
+      "fork",
+      "archive",
+      "alias",
+      "project",
+      "select",
+    ]);
   } finally {
     f.dispose();
   }
@@ -1933,6 +2593,7 @@ test("sessions older than the recent window return to their own workspace", () =
 test("sessions inside the working-day window stay recent, older ones do not", () => {
   const f = setup({ ids: ["a", "b"], pinned: [] });
   try {
+    f.external({ ...f.saved(), recentDays: 3, recentWorkdays: true });
     const now = Date.now();
     f.list.byId.a.updatedAt = now - 3600 * 1000;
     f.list.byId.b.updatedAt = now - 30 * 86400000;
@@ -2010,6 +2671,86 @@ function archiveButton(f, id) {
   return found;
 }
 
+test("bulk archive confirms once and never stops activity, even when Host refuses", async () => {
+  const f = setup({
+    ids: ["a", "b", "idle"],
+    pinned: ["a"],
+    archive: async (id) => {
+      if (id === "a") throw refusal;
+    },
+  });
+  try {
+    f.publishStatuses([["b", { running: true }]]);
+    for (const id of f.list.ids) {
+      f.nodes(f.row(id))
+        .find((n) => n.props.className === "gp-title")
+        .props.onClick({ metaKey: true });
+      f.render();
+    }
+    assert.equal(
+      f.nodes().filter((n) => n.props["data-checked"] === true).length,
+      4,
+    );
+    const bar = f.find((n) => n.props.className === "gp-bulk");
+    f.nodes(bar)
+      .find((n) => n.props.key === "archive")
+      .props.onClick();
+    f.render();
+    assert.deepEqual(f.archiveCalls, []);
+    await f.find((n) => n.props.className === "gp-batch-go").props.onClick();
+    f.render();
+    assert.deepEqual(f.archiveCalls, [["a"], ["idle"]]);
+    const report = f.find((n) => n.props.className === "gp-settings");
+    assert.match(text(report), /activitySchedule/);
+    assert.match(text(report), /activityTurn/);
+    assert.ok(!f.nodes().some((n) => n.props.className === "gp-confirm-go"));
+  } finally {
+    f.dispose();
+  }
+});
+test("legacy numbers and repeated components stay out of rows; aliases do not rename sessions", () => {
+  const f = setup();
+  try {
+    f.list.byId.a.title = "3-[global-pins]侧栏与本地搜索优化";
+    f.render();
+    const title = () =>
+      f.nodes(f.row("a")).find((n) => n.props.className === "gp-title");
+    assert.equal(text(title()), "侧栏与本地搜索优化");
+    assert.ok(!f.nodes().some((n) => n.props.className === "gp-meta"));
+    f.external({
+      ...f.saved(),
+      aliases: { a: "个人别名" },
+      projects: { w: "侧栏" },
+      view: "project",
+    });
+    assert.equal(text(title()), "个人别名");
+    assert.equal(f.list.byId.a.title, "3-[global-pins]侧栏与本地搜索优化");
+    assert.equal(
+      f
+        .nodes()
+        .filter((n) => n.props.className === "gp-project" && text(n) === "侧栏")
+        .length,
+      5,
+    );
+    openRowMenu(f, "a");
+    assert.equal(f.nodes().filter((n) => n.props.role === "menu").length, 1);
+    f.find(
+      (n) => n.props.role === "menuitem" && text(n) === "rename",
+    ).props.onClick();
+    f.render();
+    assert.ok(
+      f
+        .nodes()
+        .some(
+          (n) =>
+            n.type === "input" &&
+            n.props.value === "3-[global-pins]侧栏与本地搜索优化",
+        ),
+    );
+  } finally {
+    f.dispose();
+  }
+});
 test("archive refusal asks before stopping the named work", async () => {
   const f = setup({
     archive: async (_id, options) => {
@@ -2021,6 +2762,10 @@ test("archive refusal asks before stopping the named work", async () => {
     await archiveButton(f, "a").props.onClick();
     f.render();
     const dialog = f.find((node) => node.props.role === "alertdialog");
+    assert.equal(dialog.type, "dialog");
+    let opened = 0;
+    dialog.props.ref({ showModal: () => opened++ });
+    assert.equal(opened, 1);
     assert.match(text(dialog), /Daily retry/);
     assert.equal(f.archiveCalls.length, 1);
     assert.equal(f.archiveCalls[0].length, 1, "no stop before confirmation");
@@ -2165,6 +2910,716 @@ test("the header button and Cmd/Ctrl+F reach the same palette", () => {
     assert.equal(
       f.find((node) => node.props.className === "gp-find-input").props.value,
       "hello",
+    );
+  } finally {
+    f.dispose();
+  }
+});
+
+// ---- Advanced search: filters, aliases, match context ---------------------
+
+test("advanced filters stay collapsed and combine project, pinned, archived and date", async () => {
+  const f = setup({ ids: ["a", "b", "c"], pinned: ["a"] });
+  try {
+    f.external({
+      mode: "manual",
+      orders: { pins: ["a"], w: ["a", "b", "c"] },
+      sessionProjects: { a: "Alpha", b: "Beta", c: "Gamma" },
+    });
+    f.list.byId.a.title = "[Alpha] match one";
+    f.list.byId.b.title = "[Beta] match two";
+    f.list.byId.c.title = "[Gamma] match six";
+    f.list.byId.a.updatedAt = Date.now();
+    f.ws.archivedSessionIds = ["c"];
+    f.render();
+    openFind(f);
+    findInput(f).props.onChange({ target: { value: "match" } });
+    f.render();
+    const keys = () => findRows(f).map((row) => row.props.key);
+    assert.deepEqual(keys(), ["a", "b", "c"]);
+    assert.equal(
+      f.nodes().some((node) => node.props.id === "gp-find-filters"),
+      false,
+      "the palette opens simple",
+    );
+    const toggle = () =>
+      f.find((node) => node.props.className === "gp-find-filter-toggle");
+    assert.equal(toggle().props["aria-expanded"], "false");
+    toggle().props.onClick();
+    f.render();
+    assert.equal(toggle().props["aria-expanded"], "true");
+    const panel = () => f.find((node) => node.props.id === "gp-find-filters");
+    assert.equal(
+      f.nodes(panel()).filter((node) => node.type === "select").length,
+      3,
+    );
+    const select = (index, value) => {
+      const nodes = f.nodes(panel()).filter((node) => node.type === "select");
+      nodes[index].props.onChange({ target: { value } });
+      f.render();
+    };
+    const check = (index, checked) => {
+      const nodes = f
+        .nodes(panel())
+        .filter(
+          (node) => node.type === "input" && node.props.type === "checkbox",
+        );
+      nodes[index].props.onChange({ target: { checked } });
+      f.render();
+    };
+    const reset = () => {
+      f.find(
+        (node) => node.props.className === "gp-find-reset",
+      ).props.onClick();
+      f.render();
+    };
+    select(0, "Alpha");
+    assert.deepEqual(keys(), ["a"], "project filter narrows");
+    reset();
+    check(0, true);
+    assert.deepEqual(keys(), ["a"], "pinned-only narrows");
+    reset();
+    check(1, true);
+    assert.deepEqual(keys(), ["c"], "archived-only narrows");
+    reset();
+    select(2, "today");
+    assert.deepEqual(keys(), ["a"], "date range narrows");
+    reset();
+    assert.deepEqual(keys(), ["a", "b", "c"], "reset restores every row");
+    await wait(SEARCH_WAIT);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("archived-only still finds archived rows when the scope switch excludes them", async () => {
+  const f = setup({ ids: ["a", "b"], pinned: [] });
+  try {
+    f.external({
+      mode: "manual",
+      orders: { pins: [], w: ["a", "b"] },
+      searchArchived: false,
+    });
+    f.list.byId.a.title = "alpha match";
+    f.list.byId.b.title = "beta match";
+    f.ws.archivedSessionIds = ["b"];
+    f.render();
+    openFind(f);
+    findInput(f).props.onChange({ target: { value: "match" } });
+    f.render();
+    assert.deepEqual(
+      findRows(f).map((row) => row.props.key),
+      ["a"],
+      "the default scope hides the archived row",
+    );
+    f.find(
+      (node) => node.props.className === "gp-find-filter-toggle",
+    ).props.onClick();
+    f.render();
+    const panel = f.find((node) => node.props.id === "gp-find-filters");
+    f.nodes(panel)
+      .filter(
+        (node) => node.type === "input" && node.props.type === "checkbox",
+      )[1]
+      .props.onChange({ target: { checked: true } });
+    f.render();
+    assert.deepEqual(
+      findRows(f).map((row) => row.props.key),
+      ["b"],
+      "archived-only overrides the scope switch",
+    );
+  } finally {
+    f.dispose();
+  }
+});
+
+test("an alias and the stored old title stay searchable without the sequence number", () => {
+  const f = setup({ ids: ["a", "b"], pinned: [] });
+  try {
+    f.external({
+      mode: "manual",
+      orders: { pins: [], w: ["a", "b"] },
+      aliases: { a: "项目甲" },
+    });
+    f.list.byId.a.title = "12 - [proj] 旧标题";
+    f.list.byId.b.title = "12 - [proj] 别的旧标题";
+    f.render();
+    openFind(f);
+    const query = (value) => {
+      findInput(f).props.onChange({ target: { value } });
+      f.render();
+    };
+    const titleText = () =>
+      text(
+        f
+          .nodes(findRows(f)[0])
+          .find((node) => node.props.className === "gp-find-title"),
+      );
+    query("项目甲");
+    assert.deepEqual(
+      findRows(f).map((row) => row.props.key),
+      ["a"],
+      "the alias matches",
+    );
+    assert.match(titleText(), /项目甲/);
+    assert.match(titleText(), /旧标题/, "the stored old title stays visible");
+    assert.equal(titleText().includes("12 - "), false, "number hidden");
+    query("旧标题");
+    assert.deepEqual(
+      findRows(f)
+        .map((row) => row.props.key)
+        .sort(),
+      ["a", "b"],
+      "the old title is searchable",
+    );
+  } finally {
+    f.dispose();
+  }
+});
+
+test("the archived scope is saved in preferences", () => {
+  const f = setup({ ids: ["a"], pinned: [] });
+  try {
+    openFind(f);
+    const scope = () =>
+      f
+        .find((node) => node.props.className === "gp-find-archive")
+        .children.find((child) => child?.type === "input");
+    scope().props.onChange({ target: { checked: false } });
+    f.render();
+    assert.equal(f.saved().searchArchived, false);
+    assert.equal(scope().props.checked, false);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("a preference update wins over the in-memory scope switch", () => {
+  const f = setup({ ids: ["a"], pinned: [] });
+  try {
+    openFind(f);
+    f.external({
+      mode: "manual",
+      orders: { pins: [], w: ["a"] },
+      searchArchived: false,
+    });
+    const scope = () =>
+      f
+        .find((node) => node.props.className === "gp-find-archive")
+        .children.find((child) => child?.type === "input");
+    assert.equal(scope().props.checked, false, "disk preference applies");
+  } finally {
+    f.dispose();
+  }
+});
+
+test("a host without the context op degrades to the snippet with an explicit note", async () => {
+  const f = setup({
+    ids: ["a"],
+    pinned: [],
+    search: async () => ({
+      state: "ready",
+      items: [{ sessionId: "a", snippet: "alpha target", match: "body" }],
+      truncated: false,
+    }),
+  });
+  try {
+    f.list.byId.a.title = "Alpha doc";
+    openFind(f);
+    findInput(f).props.onChange({ target: { value: "alpha" } });
+    f.render();
+    await wait(SEARCH_WAIT);
+    await settle(f);
+    f.find(
+      (node) => node.props.className === "gp-find-context-open",
+    ).props.onClick({ stopPropagation() {} });
+    f.render();
+    await settle(f);
+    assert.equal(
+      text(f.find((node) => node.props.className === "gp-find-context-status")),
+      "contextUnsupported",
+    );
+    assert.equal(
+      text(f.find((node) => node.props.className === "gp-find-context-note")),
+      "contextJumpHint",
+      "the jump degradation is stated next to the action",
+    );
+  } finally {
+    f.dispose();
+  }
+});
+
+// A trim client harness for the HTTP contract: the shared `setup` above
+// rebuilds every answer into a search payload, so it cannot carry context
+// messages or expose the request method.
+function advancedSearchHarness({
+  fetchImpl,
+  ids = ["a"],
+  pinned = [],
+  archived = [],
+  aliases,
+} = {}) {
+  let component,
+    plugin,
+    cursor = 0,
+    dirty = false,
+    tree;
+  const hooks = [],
+    effects = [],
+    storage = new Map(),
+    openCalls = [],
+    copied = [];
+  storage.set(
+    KEY,
+    JSON.stringify({
+      mode: "manual",
+      orders: { pins: [...pinned], w: [...ids] },
+      ...(aliases ? { aliases } : {}),
+    }),
+  );
+  const React = {
+    Fragment: "fragment",
+    createElement(type, props, ...children) {
+      return { type, props: props || {}, children: children.flat(Infinity) };
+    },
+    useState(initial) {
+      const i = cursor++;
+      if (!(i in hooks))
+        hooks[i] = typeof initial === "function" ? initial() : initial;
+      return [
+        hooks[i],
+        (value) => {
+          const next = typeof value === "function" ? value(hooks[i]) : value;
+          if (!Object.is(next, hooks[i])) {
+            hooks[i] = next;
+            dirty = true;
+          }
+        },
+      ];
+    },
+    useRef(initial) {
+      const i = cursor++;
+      return (hooks[i] ||= { current: initial });
+    },
+    useEffect(fn, deps) {
+      const i = cursor++,
+        old = hooks[i];
+      if (!old || deps.some((value, n) => !Object.is(value, old.deps[n]))) {
+        effects.push(() => {
+          old?.cleanup?.();
+          hooks[i] = { deps, cleanup: fn() };
+        });
+      }
+    },
+  };
+  const sandbox = {
+    window: {
+      __ModuleLoader__: {
+        load(entry) {
+          plugin = entry.factory(() => React);
+        },
+      },
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() {
+        return true;
+      },
+      localStorage: {
+        getItem: (key) => storage.get(key) ?? null,
+        setItem: (key, value) => storage.set(key, value),
+      },
+    },
+    localStorage: {
+      getItem: (key) => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, value),
+    },
+    fetch: fetchImpl,
+    navigator: {
+      clipboard: {
+        writeText: async (value) => {
+          copied.push(value);
+        },
+      },
+    },
+    Event: class {
+      constructor(type) {
+        this.type = type;
+      }
+    },
+    URL,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+  };
+  vm.runInNewContext(
+    fs.readFileSync(new URL("../client.js", import.meta.url), "utf8"),
+    sandbox,
+  );
+  let injected;
+  const services = {
+    uiWorkspace: {
+      openSession: (id) => openCalls.push(id),
+      openWorkspace: async () => {},
+      startSession() {},
+      pickDirectory: async () => null,
+    },
+    sessions: {},
+    workspaces: { create: async () => ({ workspaceId: "w" }) },
+    remote: new Proxy(
+      {},
+      { get: () => ({ rename: async () => ({ ok: true }) }) },
+    ),
+  };
+  plugin.apply(
+    new Proxy(
+      {
+        ...services,
+        effect: (fn) => fn(),
+        locale: { register: () => () => {} },
+        slots: {
+          inject: (_name, fn) => fn(),
+          register: (options, fn) => {
+            if (options.name === "sidebar.workspaces") {
+              component = fn;
+              injected = options.inject();
+            }
+            return () => {};
+          },
+        },
+      },
+      { get: (target, key) => target[key] },
+    ),
+  );
+  const ws = {
+    phase: "ready",
+    state: "idle",
+    pinnedSessionIds: [...pinned],
+    archivedSessionIds: [...archived],
+    items: [{ workspaceId: "w", title: "Workspace", sessionIds: [...ids] }],
+  };
+  const list = {
+    ids: [...ids],
+    byId: Object.fromEntries(
+      ids.map((id, i) => [
+        id,
+        { id, title: id, updatedAt: 100 - i, retainedBy: {} },
+      ]),
+    ),
+  };
+  const props = {
+    wide: true,
+    t: (key) => key,
+    useSessions: (select) => select(list),
+    useWorkspaces: (select) => select(ws),
+    useSessionStatus: (select) => select(new Map()),
+    api: injected.api,
+  };
+  function render() {
+    let count = 0;
+    do {
+      assert.ok(count++ < 20, "hook effects must settle");
+      dirty = false;
+      cursor = 0;
+      tree = component(props);
+      while (effects.length) effects.shift()();
+    } while (dirty);
+    return tree;
+  }
+  function nodes(node = tree) {
+    if (!node || typeof node !== "object") return [];
+    return [
+      node,
+      ...node.children.flatMap((child) => (child == null ? [] : nodes(child))),
+    ];
+  }
+  const find = (predicate) => {
+    const node = nodes().find(predicate);
+    assert.ok(node, "expected a rendered node");
+    return node;
+  };
+  render();
+  return {
+    render,
+    nodes,
+    find,
+    list,
+    ws,
+    openCalls,
+    copied,
+    input: () => find((node) => node.props.className === "gp-find-input"),
+    open() {
+      find((node) => node.props.className === "gp-search-open").props.onClick();
+      render();
+    },
+    dispose() {
+      for (const hook of hooks) hook?.cleanup?.();
+    },
+  };
+}
+
+test("a narrowed search posts the qualified ids and an empty list never falls back to all", async () => {
+  const calls = [];
+  const fetchImpl = async (url, options = {}) => {
+    const target = new URL(String(url), "http://127.0.0.1");
+    calls.push({
+      url: target,
+      method: options.method || "GET",
+      body: options.body ? JSON.parse(options.body) : null,
+      headers: options.headers || {},
+    });
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        state: "ready",
+        items: [],
+        truncated: false,
+      }),
+    };
+  };
+  const f = advancedSearchHarness({
+    fetchImpl,
+    ids: ["a", "b", "c"],
+    archived: ["b"],
+  });
+  const flush = async () => {
+    await new Promise((resolve) => setImmediate(resolve));
+    f.render();
+  };
+  try {
+    for (const id of ["a", "b", "c"]) f.list.byId[id].title = `doc ${id}`;
+    f.list.byId.a.title = "match alpha";
+    f.list.byId.b.title = "match beta";
+    f.list.byId.c.title = "match gamma";
+    f.open();
+    f.input().props.onChange({ target: { value: "match" } });
+    f.render();
+    await wait(SEARCH_WAIT);
+    await flush();
+    const plain = calls
+      .filter((call) => call.method === "GET")
+      .filter((call) => call.url.searchParams.get("q") === "match")
+      .at(-1);
+    assert.ok(plain, "an unscoped search keeps the GET route");
+    assert.equal(plain.url.searchParams.get("limit"), "50");
+    assert.equal(plain.url.searchParams.get("op"), null);
+    f.find(
+      (node) => node.props.className === "gp-find-filter-toggle",
+    ).props.onClick();
+    f.render();
+    const panel = f.find((node) => node.props.id === "gp-find-filters");
+    f.nodes(panel)
+      .filter(
+        (node) => node.type === "input" && node.props.type === "checkbox",
+      )[1]
+      .props.onChange({ target: { checked: true } });
+    f.render();
+    await wait(SEARCH_WAIT);
+    await flush();
+    const restricted = calls.filter((call) => call.method === "POST").at(-1);
+    assert.ok(restricted, "a narrowed search posts before the Host cap");
+    assert.equal(restricted.url.searchParams.get("op"), "search");
+    assert.deepEqual(restricted.body, { q: "match", limit: 50, ids: ["b"] });
+    assert.equal(restricted.headers["X-Global-Pins"], "1");
+    assert.equal(restricted.headers["content-type"], "application/json");
+    const dateSelect = f
+      .nodes(panel)
+      .filter((node) => node.type === "select")[2];
+    dateSelect.props.onChange({ target: { value: "today" } });
+    f.render();
+    await wait(SEARCH_WAIT);
+    await flush();
+    const empty = calls.filter((call) => call.method === "POST").at(-1);
+    assert.deepEqual(empty.body.ids, [], "an empty answer stays empty");
+    assert.deepEqual(
+      findRows(f).map((row) => row.props.key),
+      [],
+      "no row survives the filters",
+    );
+    assert.ok(
+      f.nodes().some((node) => node.children[0] === "noFilterMatch"),
+      "the empty state names the filters",
+    );
+    f.find((node) => node.props.className === "gp-find-reset").props.onClick();
+    f.render();
+    await wait(SEARCH_WAIT);
+    await flush();
+    const restored = calls.filter((call) => call.method === "GET").at(-1);
+    assert.equal(restored.url.searchParams.get("q"), "match");
+    assert.equal(restored.url.searchParams.get("op"), null);
+    // Excluding archived conversations is a narrowing too: the Host must not
+    // spend its cap on archived hits that the client would drop.
+    f.find((node) => node.props.className === "gp-find-archive")
+      .children.find((child) => child?.type === "input")
+      .props.onChange({ target: { checked: false } });
+    f.render();
+    await wait(SEARCH_WAIT);
+    await flush();
+    const excludeArchived = calls
+      .filter((call) => call.method === "POST")
+      .at(-1);
+    assert.deepEqual(excludeArchived.body.ids, ["a", "c"]);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("a missing conversation reports that it is gone instead of an empty preview", async () => {
+  const fetchImpl = async (url, options = {}) => {
+    const target = new URL(String(url), "http://127.0.0.1");
+    if (target.searchParams.get("op") === "context")
+      return {
+        ok: false,
+        status: 404,
+        json: async () => ({ ok: false, error: "session not found" }),
+      };
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        state: "ready",
+        items: [{ sessionId: "a", snippet: "alpha target", match: "body" }],
+        truncated: false,
+      }),
+    };
+  };
+  const f = advancedSearchHarness({ fetchImpl, ids: ["a"] });
+  try {
+    f.list.byId.a.title = "Alpha doc";
+    f.open();
+    f.input().props.onChange({ target: { value: "alpha" } });
+    f.render();
+    await wait(SEARCH_WAIT);
+    await new Promise((resolve) => setImmediate(resolve));
+    f.render();
+    f.find(
+      (node) => node.props.className === "gp-find-context-open",
+    ).props.onClick({ stopPropagation() {} });
+    f.render();
+    await new Promise((resolve) => setImmediate(resolve));
+    f.render();
+    assert.equal(
+      text(f.find((node) => node.props.className === "gp-find-context-status")),
+      "contextGone",
+    );
+  } finally {
+    f.dispose();
+  }
+});
+
+test("match context renders the window, steps, copies and opens the conversation", async () => {
+  const calls = [];
+  const context = {
+    ok: true,
+    messages: [
+      { seq: 10, role: "user", text: "before" },
+      { seq: 11, role: "user", text: "alpha target", match: "exact" },
+      { seq: 12, role: "assistant", text: "after" },
+    ],
+    index: 1,
+    total: 2,
+    seq: 11,
+  };
+  const fetchImpl = async (url, options = {}) => {
+    const target = new URL(String(url), "http://127.0.0.1");
+    calls.push({
+      url: target,
+      method: options.method || "GET",
+      body: options.body ? JSON.parse(options.body) : null,
+    });
+    if (target.searchParams.get("op") === "context")
+      return { ok: true, status: 200, json: async () => context };
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        state: "ready",
+        items: [{ sessionId: "a", snippet: "alpha target", match: "body" }],
+        truncated: false,
+      }),
+    };
+  };
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  const f = advancedSearchHarness({ fetchImpl, ids: ["a", "b"] });
+  try {
+    f.list.byId.a.title = "Alpha doc";
+    f.list.byId.b.title = "Beta doc";
+    f.open();
+    f.input().props.onChange({ target: { value: "alpha" } });
+    f.render();
+    await wait(SEARCH_WAIT);
+    await new Promise((resolve) => setImmediate(resolve));
+    f.render();
+    f.find(
+      (node) => node.props.className === "gp-find-context-open",
+    ).props.onClick({ stopPropagation() {} });
+    f.render();
+    await flush();
+    f.render();
+    const requested = calls.find(
+      (call) => call.url.searchParams.get("op") === "context",
+    );
+    assert.equal(requested.url.searchParams.get("id"), "a");
+    assert.equal(requested.url.searchParams.get("q"), "alpha");
+    assert.equal(requested.url.searchParams.get("offset"), "0");
+    const messages = () =>
+      f
+        .nodes()
+        .filter((node) => node.props.className === "gp-find-context-msg");
+    assert.equal(messages().length, 3);
+    assert.equal(messages()[1].props["aria-current"], "true");
+    assert.equal(messages()[1].props["data-match"], "true");
+    assert.equal(
+      text(
+        f
+          .nodes(messages()[1])
+          .find((node) => node.props.className === "gp-find-context-text"),
+      ).replace(/\s+/gu, " "),
+      "alpha target",
+    );
+    assert.equal(
+      text(f.nodes(messages()[1]).find((node) => node.type === "mark")),
+      "alpha",
+      "the matched term is highlighted",
+    );
+    assert.equal(
+      text(f.find((node) => node.props.className === "gp-find-context-note")),
+      "contextJumpHint",
+    );
+    f.find(
+      (node) =>
+        node.props.type === "button" && node.children[0] === "contextNext ↓",
+    ).props.onClick();
+    f.render();
+    await flush();
+    f.render();
+    assert.deepEqual(
+      calls
+        .filter((call) => call.url.searchParams.get("op") === "context")
+        .map((call) => call.url.searchParams.get("offset")),
+      ["0", "1"],
+      "next match asks for the following match ordinal",
+    );
+    await f
+      .find(
+        (node) =>
+          node.props.type === "button" && node.children[0] === "contextCopy",
+      )
+      .props.onClick();
+    assert.deepEqual(f.copied, ["alpha target"]);
+    f.find(
+      (node) =>
+        node.props.type === "button" && node.children[0] === "contextJump",
+    ).props.onClick();
+    f.render();
+    assert.deepEqual(f.openCalls, ["a"], "the conversation opens");
+    assert.equal(
+      f.nodes().some((node) => node.type === "dialog"),
+      false,
+      "the palette closes",
     );
   } finally {
     f.dispose();
