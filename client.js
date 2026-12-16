@@ -490,7 +490,16 @@ window.__ModuleLoader__.load({
       archive: "Archive",
       restore: "Restore",
       rename: "Rename",
-      fork: "Fork",
+      fork: "Fork session",
+      markRead: "Mark as read",
+      markUnread: "Mark as unread",
+      copySessionId: "Copy Session ID",
+      sessionIdCopied: "Session ID copied",
+      sessionIdCopyFailed: "Copy failed. Try again.",
+      readingFailed: "Could not confirm reading state. Try again.",
+      forkRequiresOpen:
+        "Open the original session to complete migration before creating a branch.",
+      forkFailed: "Could not fork the session. Try again.",
       navigateWorkspace: "Go to workspace",
       more: "Actions",
       sort: "Sort conversations",
@@ -616,7 +625,15 @@ window.__ModuleLoader__.load({
       archive: "归档",
       restore: "恢复",
       rename: "重命名",
-      fork: "分叉",
+      fork: "分叉会话",
+      markRead: "标为已读",
+      markUnread: "标为未读",
+      copySessionId: "复制 Session ID",
+      sessionIdCopied: "Session ID 已复制",
+      sessionIdCopyFailed: "复制失败，请重试",
+      readingFailed: "未能确认阅读状态，请重试",
+      forkRequiresOpen: "请先打开原会话完成迁移，再创建分支",
+      forkFailed: "无法分叉会话，请重试",
       navigateWorkspace: "导航到对应工作区",
       more: "操作",
       sort: "会话排序",
@@ -874,6 +891,9 @@ window.__ModuleLoader__.load({
         list = p.useSessions((s) => s),
         ws = p.useWorkspaces((s) => s),
         statuses = p.useSessionStatus((s) => s);
+      const readingReady = p.useReadingReady
+        ? p.useReadingReady((ready) => ready)
+        : true;
       const [prefs, setPrefs] = React.useState(() => {
         try {
           return clean(JSON.parse(localStorage.getItem(KEY) || "null"));
@@ -914,6 +934,7 @@ window.__ModuleLoader__.load({
         [revealWorkspace, setRevealWorkspace] = React.useState(null),
         [flash, setFlash] = React.useState(null),
         [flashWorkspace, setFlashWorkspace] = React.useState(null),
+        [notice, setNotice] = React.useState(""),
         // Local calendar day; the Recent section is rebuilt when it changes.
         [day, setDay] = React.useState(() => dayKey(Date.now()));
       const findInput = React.useRef(null),
@@ -996,6 +1017,13 @@ window.__ModuleLoader__.load({
         }, 1400);
         return () => clearTimeout(timer);
       }, [flash, flashWorkspace]);
+      React.useEffect(() => {
+        if (!notice) return;
+        const timer = setTimeout(() => {
+          if (mounted.current) setNotice("");
+        }, 2000);
+        return () => clearTimeout(timer);
+      }, [notice]);
       React.useEffect(() => {
         // Runs again after a fold change has rendered the target row.
         if (!reveal || typeof document === "undefined") return;
@@ -2042,6 +2070,30 @@ window.__ModuleLoader__.load({
           field.remove();
         }
       }
+      async function writeClipboard(text) {
+        try {
+          await navigator.clipboard.writeText(text);
+          return true;
+        } catch {
+          return legacyCopyText(text);
+        }
+      }
+      async function copySessionIdText(id) {
+        let copied = false;
+        try {
+          copied = await writeClipboard(id);
+        } catch {
+          copied = false;
+        }
+        if (!mounted.current) return;
+        if (copied) {
+          setError("");
+          setNotice(t("sessionIdCopied"));
+        } else {
+          setNotice("");
+          setError(t("sessionIdCopyFailed"));
+        }
+      }
       async function copyFindContext() {
         const current = findContext;
         if (!current || current.messages.length === 0) return;
@@ -2050,13 +2102,7 @@ window.__ModuleLoader__.load({
           current.messages.find((message) => message.match)?.text ||
           current.messages.map((message) => message.text).join("\n\n");
         if (!text) return;
-        let copied = false;
-        try {
-          await navigator.clipboard.writeText(text);
-          copied = true;
-        } catch {
-          copied = legacyCopyText(text);
-        }
+        const copied = await writeClipboard(text);
         if (!mounted.current) return;
         setFindContext((value) =>
           value && value.id === current.id
@@ -2742,6 +2788,10 @@ window.__ModuleLoader__.load({
             !archived &&
             !byId[id].blank &&
             status?.completionUnread === true;
+        const unread = status?.completionUnread === true;
+        const markAllowed =
+          !archived && (!api.can || api.can(id, "sessionStatus/mark"));
+        const forkAllowed = !api.can || api.can(id, "session/fork");
         return h(
           "div",
           { key: id, className: "gp-row-wrap" },
@@ -3025,7 +3075,9 @@ window.__ModuleLoader__.load({
               },
               ...[
                 "rename",
-                "fork",
+                ...(markAllowed ? [unread ? "markRead" : "markUnread"] : []),
+                ...(forkAllowed ? ["fork"] : []),
+                "copySessionId",
                 ...(key === "pins" || key === "recent"
                   ? ["navigateWorkspace"]
                   : []),
@@ -3043,7 +3095,10 @@ window.__ModuleLoader__.load({
                   {
                     key: action,
                     role: "menuitem",
-                    disabled: busy,
+                    disabled:
+                      busy ||
+                      ((action === "markRead" || action === "markUnread") &&
+                        !readingReady),
                     onClick: () => {
                       closeMenu(
                         action !== "rename" && action !== "navigateWorkspace",
@@ -3057,6 +3112,36 @@ window.__ModuleLoader__.load({
                       }
                       if (action === "navigateWorkspace")
                         return navigateToWorkspace(id);
+                      if (action === "copySessionId") {
+                        void copySessionIdText(id);
+                        return;
+                      }
+                      if (action === "markRead" || action === "markUnread") {
+                        if (!readingReady) return;
+                        return run(async () => {
+                          try {
+                            await api.mark(id, action === "markUnread");
+                          } catch {
+                            throw new Error(t("readingFailed"));
+                          }
+                        });
+                      }
+                      if (action === "fork")
+                        return run(async () => {
+                          try {
+                            await api.fork(id);
+                          } catch (e) {
+                            const code =
+                              e?.rpcError?.code ?? e?.data?.code ?? e?.code;
+                            throw new Error(
+                              t(
+                                code === "session/migration-required"
+                                  ? "forkRequiresOpen"
+                                  : "forkFailed",
+                              ),
+                            );
+                          }
+                        });
                       if (action === "alias" || action === "project")
                         return editField(
                           action === "alias" ? "aliases" : "sessionProjects",
@@ -3712,6 +3797,7 @@ window.__ModuleLoader__.load({
             ": ",
             error,
           ),
+        notice && h("div", { className: "gp-note", role: "status" }, notice),
         h(
           "div",
           { className: "gp-header gp-toolbar" },
@@ -4926,6 +5012,9 @@ window.__ModuleLoader__.load({
         "sessions",
         "remote",
         "remote.session",
+        "remoteAccess",
+        "uiSession",
+        "uiSession.sessionStatus",
       ],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register("local.globalPins", { en, zh }));
@@ -4966,6 +5055,9 @@ window.__ModuleLoader__.load({
               priority: -100,
               locale: "local.globalPins",
               inject: () => ({
+                hooks: {
+                  readingReady: ctx.uiSession.sessionStatus.readingReady,
+                },
                 api: {
                   readSettings: () => localData("settings"),
                   saveSettings: (settings, revision) =>
@@ -5066,6 +5158,12 @@ window.__ModuleLoader__.load({
                     ctx.uiWorkspace.forkSession(id, undefined, {
                       allowMigration: false,
                     }),
+                  can: (id, action) =>
+                    ctx.remoteAccess
+                      .source("session", id, action)
+                      .getSnapshot(),
+                  mark: (id, unread) =>
+                    ctx.uiSession.sessionStatus.mark(id, unread),
                   rename: async (sessionId, title) => {
                     const r = await ctx.remote.session.rename({
                       sessionId,
