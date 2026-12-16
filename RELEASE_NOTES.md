@@ -1,3 +1,11 @@
+# v1.5.1
+
+- Split `@local/session-title-format` back into its own bundle. Global Pins keeps the sidebar, search, workspace navigation and native context menu actions; install the standalone title plugin alongside it when automatic main-line titles are wanted.
+- Global Pins no longer disables the shipped title provider, injects `llm` / `sessionTitle`, or carries the title modules and configuration; its metadata, locales and README are restored to describe Global Pins only.
+- Upgrading from v1.5.0: reinstall the standalone `@local/session-title-format` plugin if you still want main-line session titles.
+
+All 214 automated tests pass on Node 22, plus Prettier, syntax checks and package dry-run. Tested against DeepSeek Harness 0.3.0-rc.2.
+
 # v1.5.0
 
 - Right-click a conversation to mark it read or unread, copy its Session ID, or fork it. Reading state stays synchronized with the Host, follows `sessionStatus/mark` permissions, and is hidden for archived conversations; clipboard copy confirms in the sidebar and keeps the legacy fallback.

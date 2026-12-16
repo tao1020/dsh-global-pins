@@ -4,7 +4,7 @@
 
 ## 安装与升级
 
-从 [GitHub Releases](https://github.com/tao1020/dsh-global-pins/releases/latest) 复制已发布版本的 `.tgz` 地址，在 DSH 中安装。当前版本为 v1.5.0，可通过该地址下载。使用本地链接的开发者不必重装，更新后请完全退出并重新启动 DSH，让客户端和宿主使用相同版本。
+从 [GitHub Releases](https://github.com/tao1020/dsh-global-pins/releases/latest) 复制已发布版本的 `.tgz` 地址，在 DSH 中安装。当前版本为 v1.5.1，可通过该地址下载。使用本地链接的开发者不必重装，更新后请完全退出并重新启动 DSH，让客户端和宿主使用相同版本。
 
 ## 整理会话
 
