@@ -2319,6 +2319,7 @@ test("rows drop the ellipsis button but keep the right-click menu", () => {
     assert.deepEqual(items, [
       "rename",
       "fork",
+      "navigateWorkspace",
       "archive",
       "up",
       "down",
@@ -2420,6 +2421,94 @@ test("locating expands the collapsed workspace holding the current session", () 
     f.render();
     assert.equal(workspaceToggle().props["aria-expanded"], true);
     assert.equal(f.row("b").props["data-session"], "b");
+  } finally {
+    f.dispose();
+  }
+});
+
+test("context-menu workspace navigation unhides and expands the target workspace", () => {
+  const f = setup({ ids: ["a", "b"], pinned: ["a"] });
+  try {
+    f.external({
+      ...f.saved(),
+      hiddenWorkspaces: ["w"],
+      fold: { w: true },
+    });
+    assert.equal(
+      f.nodes().some((n) => n.props.className === "gp-workspace-toggle"),
+      false,
+    );
+    openRowMenu(f, "a");
+    f.find(
+      (n) =>
+        n.props.role === "menuitem" && n.children[0] === "navigateWorkspace",
+    ).props.onClick();
+    f.render();
+    assert.ok(!(f.saved().hiddenWorkspaces || []).includes("w"));
+    assert.equal(
+      f.find(
+        (n) =>
+          n.props.className === "gp-workspace-toggle" &&
+          n.props.title === "Workspace",
+      ).props["aria-expanded"],
+      true,
+    );
+    assert.equal(f.row("b").props["data-session"], "b");
+    const group = f.find(
+      (n) =>
+        n.props.className === "gp-group" && n.props["data-workspace"] === "w",
+    );
+    const header = f
+      .nodes(group)
+      .find((n) => n.props.className === "gp-header");
+    assert.equal(header.props["data-flash"], "true");
+  } finally {
+    f.dispose();
+  }
+});
+
+test("context-menu workspace navigation finds an ungrouped session", () => {
+  const f = setup({ ids: ["a", "b"], pinned: ["a"] });
+  try {
+    f.ws.items = [{ workspaceId: "w", title: "Workspace", sessionIds: ["b"] }];
+    f.render();
+    openRowMenu(f, "a");
+    f.find(
+      (n) =>
+        n.props.role === "menuitem" && n.children[0] === "navigateWorkspace",
+    ).props.onClick();
+    f.render();
+    assert.equal(
+      f.find(
+        (n) =>
+          n.props.className === "gp-workspace-toggle" &&
+          n.props.title === "ungrouped",
+      ).props["aria-expanded"],
+      true,
+    );
+    const group = f.find(
+      (n) =>
+        n.props.className === "gp-group" &&
+        n.props["data-workspace"] === "ungrouped",
+    );
+    const header = f
+      .nodes(group)
+      .find((n) => n.props.className === "gp-header");
+    assert.equal(header.props["data-flash"], "true");
+  } finally {
+    f.dispose();
+  }
+});
+
+test("workspace rows keep the in-place actions without workspace navigation", () => {
+  const f = setup({ ids: ["a", "b"], pinned: ["a"] });
+  try {
+    openRowMenu(f, "b");
+    const actions = f
+      .nodes(f.find((n) => n.props.role === "menu"))
+      .filter((n) => n.props.role === "menuitem")
+      .map((n) => n.children[0]);
+    assert.ok(!actions.includes("navigateWorkspace"));
   } finally {
     f.dispose();
   }
@@ -2556,6 +2645,7 @@ test("Recent includes seven local calendar days without removing home rows", () 
     assert.deepEqual(actions, [
       "rename",
       "fork",
+      "navigateWorkspace",
       "archive",
       "alias",
       "project",
