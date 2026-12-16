@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Global pinned conversations and main-line titles",
-    "description": "Pin and organize conversations across workspaces, search titles and messages with a local index, and name sessions as [<project>]<task> without numbers. Workspace membership stays intact; disable to restore the original sidebar and shipped session titles."
+    "title": "Global pinned conversations",
+    "description": "Pin and organize conversations across workspaces. Search titles and messages with a local index. Workspace membership stays intact; disable to restore the original sidebar."
   }
 }
