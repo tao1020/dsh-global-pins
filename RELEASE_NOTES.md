@@ -1,3 +1,13 @@
+# v1.5.0
+
+- Right-click a conversation to mark it read or unread, copy its Session ID, or fork it. Reading state stays synchronized with the Host, follows `sessionStatus/mark` permissions, and is hidden for archived conversations; clipboard copy confirms in the sidebar and keeps the legacy fallback.
+- Right-click a pinned or recent conversation and choose "Go to workspace" to unhide, expand, focus and flash its workspace.
+- Merge the standalone `@local/session-title-format` plugin into Global Pins. Automatic titles stay `[<project>]<task>` without numbers; local follow-ups do not replace the main line, manual renames stay pinned, and a sustained move to another project needs three supporting new messages. Details are in `docs/TITLES.md`.
+- The bundle now disables the shipped free-form title provider (`optional-session-title-all-prompts`) and carries the title configuration in `cordis.patch.yml`. Uninstall the old `@local/session-title-format` bundle before enabling this version so only one provider is registered.
+- Plugin metadata, locale descriptions and README updated for the combined sidebar and title capabilities.
+
+All 268 automated tests pass on Node 22 (including the 51 title tests), plus Prettier, syntax checks and package dry-run. Tested against DeepSeek Harness 0.3.0-rc.2.
+
 # v1.4.0
 
 - Project badges, one-line titles, local aliases and delayed conversation previews replace permanent timestamps. Existing session titles are not rewritten.
