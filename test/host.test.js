@@ -110,6 +110,7 @@ function setup(failure, persistence = { list: async () => [] }) {
   let disposed = false;
   const calls = [];
   const result = { committed: true };
+  let titleProvider;
   const method = (name) => async (args) => {
     calls.push([name, args]);
     if (failure) throw failure;
@@ -148,6 +149,14 @@ function setup(failure, persistence = { list: async () => [] }) {
       register(route) {
         routes.set(route.path, route);
         return () => routes.delete(route.path);
+      },
+    },
+    sessionTitle: {
+      register(provider) {
+        titleProvider = provider;
+        return () => {
+          titleProvider = undefined;
+        };
       },
     },
   });
@@ -198,6 +207,7 @@ function setup(failure, persistence = { list: async () => [] }) {
     postSearch,
     cleanup,
     isDisposed: () => disposed,
+    titleProvider: () => titleProvider,
   };
 }
 
@@ -206,17 +216,22 @@ function payload(response) {
 }
 
 test("registers one exclusive tool and existing services only", () => {
-  const { tool } = setup();
+  const f = setup();
+  const { tool } = f;
   assert.deepEqual(inject, [
     "tools",
     "workspaceController",
     "sessionController",
     "sessionPersistence",
     "webServer",
+    "llm",
+    "sessionTitle",
   ]);
   assert.equal(tool.name, "global_pins_manage");
   assert.equal(tool.isConcurrencySafe, undefined);
   assert.equal(tool.parameters.additionalProperties, false);
+  assert.equal(f.titleProvider().id, "session-title-format");
+  assert.equal(f.titleProvider().automatic, "all-prompts");
 });
 
 test("plugin effect returns registration cleanup", () => {

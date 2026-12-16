@@ -2,7 +2,7 @@
   "name": "@local/global-pins",
   "version": "1.4.0",
   "private": true,
-  "description": "Organize sessions across workspaces, preview conversations and search titles and messages locally in DeepSeek Harness.",
+  "description": "Organize sessions across workspaces, preview conversations, search titles and messages locally, and format automatic session titles as [<project>]<task> in DeepSeek Harness.",
   "repository": {
     "type": "git",
     "url": "https://github.com/tao1020/dsh-global-pins.git"
@@ -22,10 +22,16 @@
     "search.js",
     "settings.js",
     "pinyin.js",
+    "title-provider.js",
+    "llm.js",
+    "format.js",
+    "context.js",
+    "stability.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
-    "docs/*.png",
+    "docs",
+    "scripts/repair-session-logs.py",
     "README.md"
   ],
   "scripts": {
