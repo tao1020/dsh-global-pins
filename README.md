@@ -1,6 +1,6 @@
-# Global pinned conversations
+# Global pinned conversations and main-line titles
 
-在 DeepSeek Harness 侧栏跨工作区置顶会话，用 `Cmd/Ctrl+F` 搜索标题和聊天正文。停用插件即可恢复原侧栏。插件使用公开的 `sidebar.workspaces` 插槽，不改动宿主文件。
+在 DeepSeek Harness 侧栏跨工作区置顶会话，用 `Cmd/Ctrl+F` 搜索标题和聊天正文，并自动把会话标题整理成不带编号的 `[项目]主线任务`。停用插件即可恢复原侧栏和内置会话标题。插件使用公开的 `sidebar.workspaces` 插槽和 `sessionTitle` 服务，不改动宿主文件。
 
 ## 安装与升级
 
@@ -28,6 +28,16 @@ DSH 0.3.0-rc.1 的公开接口只能打开会话，不能将聊天区滚动到�
 搜索在本机运行，不会把聊天记录或关键词发给外部模型。首次建索引时可先查标题，之后每 20 秒检查更新。**索引含明文，请勿分享或备份 `cache/global-pins-search`。** 索引排除工具调用、工具输出、推理和子代理会话。归档不等于删除索引。
 
 设置保存到 `$DSH_HOME/global-pins/settings.json`，未设置 `DSH_HOME` 时使用 `~/.dsh/global-pins/settings.json`。首次使用会读取当前浏览器的旧排序。可以从插件设置导出或导入 JSON。文件包含别名、项目名、分组和会话标识，可能涉及隐私，建议只保存到自己的私有备份。插件本身不会上传任何文件。配置文件不是聊天记录，也不能代替宿主的置顶和归档数据。保存失败时可点「重试」。如果另一窗口已保存新设置，请先导出本地修改，再点「重新读取」核对磁盘版本。
+
+## 自动会话标题
+
+本插件已合并独立的 `@local/session-title-format`（会话主线标题）插件，不需要再安装两个插件。安装时会禁用内置的自由标题提供方，标题形状固定为 `[项目]主线任务`，例如 `[cdc]测试kafkachangefeed`，不再带编号。
+
+- 同一个项目里的局部追问、确认和修复不会替换主线标题；如果自动标题被写窄，而最早请求仍支持更宽的主线，下一次会自动恢复。
+- 真正切换到另一个项目或工作流时，需要标题接受后至少 3 条确实支持新任务的新用户消息；只改项目名而任务不变会被拒绝。
+- 手动改名后，该会话不再自动更新标题；继续旧会话时，下一次自动标题会去掉旧编号，历史标题事件和日志不会被改写。
+- 标题模型只看到最早的请求、中间代表轮次、最近几轮和当前标题，输入有字节上限；工具输出和本地搜索索引不会发给标题模型。标题请求跟随当前会话的模型路由。
+- `targetWords`、`targetCjkCharacters`、`maxInputBytes`、`maxOutputTokens`、`timeoutMs` 在本插件的 `cordis.patch.yml` 中配置。更详细的规则见 [docs/TITLES.md](docs/TITLES.md)；旧日志修复脚本见 `scripts/repair-session-logs.py`。
 
 ## Development
 
