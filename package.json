@@ -1,6 +1,6 @@
 {
   "name": "@local/global-pins",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "private": true,
   "description": "Organize sessions across workspaces, preview conversations, search titles and messages locally, and format automatic session titles as [<project>]<task> in DeepSeek Harness.",
   "repository": {
