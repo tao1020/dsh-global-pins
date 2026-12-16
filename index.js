@@ -6,6 +6,7 @@ import {
   SETTINGS_LIMITS,
   SettingsError,
 } from "./settings.js";
+import { registerTitleProvider } from "./title-provider.js";
 
 export const inject = [
   "tools",
@@ -13,6 +14,8 @@ export const inject = [
   "sessionController",
   "sessionPersistence",
   "webServer",
+  "llm",
+  "sessionTitle",
 ];
 
 export const SEARCH_ENDPOINT = "/api/local-global-pins/search";
@@ -329,7 +332,9 @@ function validate(args) {
   return args;
 }
 
-export function apply(ctx) {
+export function apply(ctx, config) {
+  registerTitleProvider(ctx, config);
+
   ctx.effect(() =>
     ctx.tools.register({
       name: "global_pins_manage",
