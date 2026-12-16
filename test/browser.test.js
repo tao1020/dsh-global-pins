@@ -155,6 +155,12 @@ function setup({
   rename = async () => ({ ok: true }),
   search = async () => ({ state: "ready", items: [], truncated: false }),
   archive = null,
+  archived = [],
+  allowSession = () => true,
+  readingReady = true,
+  mark = async () => {},
+  fork = async () => "fork",
+  copyText = async () => {},
 } = {}) {
   let component,
     plugin,
@@ -206,6 +212,11 @@ function setup({
     },
   };
   const searchCalls = [];
+  const copied = [],
+    markCalls = [],
+    forkCalls = [];
+  let readingReadyValue = readingReady;
+  let allow = allowSession;
   const fetchStub = async (url, options = {}) => {
     const target = new URL(String(url), "http://127.0.0.1");
     if (target.searchParams.get("op") === "settings") {
@@ -272,6 +283,14 @@ function setup({
       getItem: (key) => storage.get(key) ?? null,
       setItem: (key, value) => storage.set(key, value),
     },
+    navigator: {
+      clipboard: {
+        writeText: async (value) => {
+          await copyText(value);
+          copied.push(value);
+        },
+      },
+    },
     fetch: fetchStub,
     Event: class {
       constructor(type) {
@@ -299,6 +318,10 @@ function setup({
       openWorkspace: workspaceOpened,
       openSession: (id) => openCalls.push(id),
       startSession: () => {},
+      forkSession: async (id, _onCreated, options) => {
+        forkCalls.push([id, options]);
+        return fork(id, options);
+      },
     },
     sessions: {},
     workspaces: {
@@ -324,6 +347,20 @@ function setup({
         },
       },
     ),
+    remoteAccess: {
+      source: (_kind, id, action) => ({
+        getSnapshot: () => allow(id, action),
+      }),
+    },
+    uiSession: {
+      sessionStatus: {
+        readingReady: { getSnapshot: () => readingReadyValue },
+        mark: async (id, unread) => {
+          markCalls.push([id, unread]);
+          await mark(id, unread);
+        },
+      },
+    },
   };
   plugin.apply(
     new Proxy(
@@ -377,7 +414,7 @@ function setup({
     phase: "ready",
     state: "idle",
     pinnedSessionIds: [...pinned],
-    archivedSessionIds: [],
+    archivedSessionIds: [...archived],
     items: [{ workspaceId: "w", title: "Workspace", sessionIds: ids }],
   };
   const list = {
@@ -398,6 +435,8 @@ function setup({
     useSessions: (select) => select(list),
     useWorkspaces: (select) => select(ws),
     useSessionStatus: (select) => select(statuses),
+    useReadingReady: (select) =>
+      select(injected.hooks.readingReady.getSnapshot()),
     api: {
       ...injected.api,
       unpin: async (id) => {
@@ -474,6 +513,9 @@ function setup({
     renameCalls,
     openCalls,
     searchCalls,
+    copied,
+    markCalls,
+    forkCalls,
     api: injected.api,
     test: plugin.test,
     dragBefore,
@@ -481,6 +523,14 @@ function setup({
     saved: () => JSON.parse(storage.get(KEY)),
     publishStatuses(entries) {
       statuses = new Map(entries);
+      render();
+    },
+    setReadingReady(value) {
+      readingReadyValue = value;
+      render();
+    },
+    setSessionAccess(fn) {
+      allow = fn;
       render();
     },
     external(value) {
@@ -2318,7 +2368,9 @@ test("rows drop the ellipsis button but keep the right-click menu", () => {
       .map((n) => n.children[0]);
     assert.deepEqual(items, [
       "rename",
+      "markUnread",
       "fork",
+      "copySessionId",
       "navigateWorkspace",
       "archive",
       "up",
@@ -2644,7 +2696,9 @@ test("Recent includes seven local calendar days without removing home rows", () 
       .map((n) => n.children[0]);
     assert.deepEqual(actions, [
       "rename",
+      "markUnread",
       "fork",
+      "copySessionId",
       "navigateWorkspace",
       "archive",
       "alias",
@@ -2653,6 +2707,159 @@ test("Recent includes seven local calendar days without removing home rows", () 
     ]);
   } finally {
     f.dispose();
+  }
+});
+
+test("context menu toggles session reading state through the host", async () => {
+  const f = setup({ ids: ["a", "b"], pinned: ["a"] });
+  try {
+    f.publishStatuses([["a", { running: false, completionUnread: false }]]);
+    openRowMenu(f, "a");
+    f.find(
+      (n) => n.props.role === "menuitem" && n.children[0] === "markUnread",
+    ).props.onClick();
+    await settle(f);
+    assert.deepEqual(f.markCalls, [["a", true]]);
+    f.publishStatuses([["a", { running: false, completionUnread: true }]]);
+    openRowMenu(f, "a");
+    f.find(
+      (n) => n.props.role === "menuitem" && n.children[0] === "markRead",
+    ).props.onClick();
+    await settle(f);
+    assert.deepEqual(f.markCalls, [
+      ["a", true],
+      ["a", false],
+    ]);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("mark read waits for reading readiness and follows session access", () => {
+  const f = setup({ ids: ["a", "b"], pinned: ["a"], readingReady: false });
+  const mark = () =>
+    f.find(
+      (n) => n.props.role === "menuitem" && n.children[0] === "markUnread",
+    );
+  try {
+    openRowMenu(f, "a");
+    assert.equal(mark().props.disabled, true);
+    f.setReadingReady(true);
+    assert.equal(mark().props.disabled, false);
+    f.setSessionAccess(
+      (_id, action) =>
+        action !== "sessionStatus/mark" && action !== "session/fork",
+    );
+    const labels = f
+      .nodes(f.find((n) => n.props.role === "menu"))
+      .filter((n) => n.props.role === "menuitem")
+      .map((n) => n.children[0]);
+    assert.ok(!labels.includes("markUnread"));
+    assert.ok(!labels.includes("fork"));
+    assert.ok(labels.includes("copySessionId"));
+    assert.ok(labels.includes("archive"));
+  } finally {
+    f.dispose();
+  }
+});
+
+test("archived rows hide reading state but keep copy Session ID", () => {
+  const f = setup({ ids: ["a", "b"], pinned: ["a"], archived: ["b"] });
+  try {
+    f.external({ ...f.saved(), showArchived: true });
+    openRowMenu(f, "b");
+    const labels = f
+      .nodes(f.find((n) => n.props.role === "menu"))
+      .filter((n) => n.props.role === "menuitem")
+      .map((n) => n.children[0]);
+    assert.ok(!labels.includes("markUnread"));
+    assert.ok(!labels.includes("markRead"));
+    assert.ok(labels.includes("restore"));
+    assert.ok(labels.includes("copySessionId"));
+  } finally {
+    f.dispose();
+  }
+});
+
+test("copy Session ID writes the clipboard and reports success or failure", async () => {
+  const ok = setup({ ids: ["a", "b"], pinned: ["a"] });
+  try {
+    openRowMenu(ok, "a");
+    ok.find(
+      (n) => n.props.role === "menuitem" && n.children[0] === "copySessionId",
+    ).props.onClick();
+    await settle(ok);
+    assert.deepEqual(ok.copied, ["a"]);
+    assert.equal(
+      text(
+        ok.find(
+          (n) => n.props.className === "gp-note" && n.props.role === "status",
+        ),
+      ),
+      "sessionIdCopied",
+    );
+    assert.equal(
+      ok.nodes().some((n) => n.props.className === "gp-error"),
+      false,
+    );
+  } finally {
+    ok.dispose();
+  }
+  const denied = setup({
+    ids: ["a", "b"],
+    pinned: ["a"],
+    copyText: async () => {
+      throw new Error("denied");
+    },
+  });
+  try {
+    openRowMenu(denied, "a");
+    denied
+      .find(
+        (n) => n.props.role === "menuitem" && n.children[0] === "copySessionId",
+      )
+      .props.onClick();
+    await settle(denied);
+    await settle(denied);
+    assert.match(
+      text(denied.find((n) => n.props.role === "alert")),
+      /sessionIdCopyFailed/,
+    );
+  } finally {
+    denied.dispose();
+  }
+});
+
+test("fork session uses the migration guard and reports localized failures", async () => {
+  for (const [code, label] of [
+    ["session/migration-required", "forkRequiresOpen"],
+    ["session/fork-unavailable", "forkFailed"],
+  ]) {
+    const f = setup({
+      ids: ["a", "b"],
+      pinned: ["a"],
+      fork: async () => {
+        const error = new Error("fork failed");
+        error.rpcError = { code };
+        throw error;
+      },
+    });
+    try {
+      openRowMenu(f, "a");
+      f.find(
+        (n) => n.props.role === "menuitem" && n.children[0] === "fork",
+      ).props.onClick();
+      await settle(f);
+      assert.equal(f.forkCalls.length, 1);
+      assert.equal(f.forkCalls[0][0], "a");
+      assert.equal(f.forkCalls[0][1].allowMigration, false);
+      assert.match(
+        text(f.find((n) => n.props.role === "alert")),
+        new RegExp(label),
+      );
+    } finally {
+      f.dispose();
+    }
   }
 });
 
@@ -3359,6 +3566,15 @@ function advancedSearchHarness({
       {},
       { get: () => ({ rename: async () => ({ ok: true }) }) },
     ),
+    remoteAccess: {
+      source: () => ({ getSnapshot: () => true }),
+    },
+    uiSession: {
+      sessionStatus: {
+        readingReady: { getSnapshot: () => true },
+        mark: async () => {},
+      },
+    },
   };
   plugin.apply(
     new Proxy(
