@@ -1,6 +1,6 @@
 {
   "name": "@local/global-pins",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "private": true,
   "description": "Organize sessions across workspaces, preview conversations and search titles and messages locally in DeepSeek Harness.",
   "repository": {
