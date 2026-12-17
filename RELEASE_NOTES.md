@@ -1,3 +1,12 @@
+# v1.5.2
+
+- Message search hits now jump straight to the matched message: older history is loaded through the Host session binding, the chat node for the matched event seq is located, collapsed process groups are revealed, and the whole message flashes while matched terms stay highlighted. If the message is not found, the search preview remains available.
+- Clicking an archived conversation in the global search restores it to its workspace before opening; a rejected restore keeps the search palette open and shows the reason inline.
+- The conversation header magnifier is an in-conversation find bar again: it searches only the current conversation, shows the match counter, switches between matches with Enter/Shift+Enter, closes with Escape, and can load older messages through the Host session API.
+- The Cmd/Ctrl+F shortcut and the sidebar magnifier still open the global search palette.
+
+All 219 automated tests pass on Node 22, plus Prettier, syntax checks and package dry-run. Tested against DeepSeek Harness 0.3.0-rc.3.
+
 # v1.5.1
 
 - Split `@local/session-title-format` back into its own bundle. Global Pins keeps the sidebar, search, workspace navigation and native context menu actions; install the standalone title plugin alongside it when automatic main-line titles are wanted.
