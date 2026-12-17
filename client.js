@@ -10,7 +10,6 @@ window.__ModuleLoader__.load({
     const SEARCH_ENDPOINT = "/api/local-global-pins/search";
     // The conversation header sits in a different slot tree than the sidebar
     // palette, so this window event is how its button opens that palette.
-    const SEARCH_OPEN_EVENT = "global-pins:search-open";
     // How many working days the Recent tab keeps, counting today when today is
     // a working day.
     const RECENT_WORKDAYS = 3;
@@ -293,6 +292,223 @@ window.__ModuleLoader__.load({
         ? { title: true, body: false }
         : { title: false, body: true };
     }
+    // The chat view keys every rendered message by its conversation node key.
+    // Search hits carry the session event seq of the matched message; map it
+    // to the node key using the Chat view snapshot exposed by the Host.
+    // User and steering nodes store the event seq on `data.seq`, while a
+    // settled assistant step exposes the assistant/message seq on
+    // `data.finalNode.seq` (its `anchorSeq` may point at the first visible
+    // chunk instead). Hidden nodes are kept as a fallback.
+    function chatNodeKeyForSeq(snapshot, seq) {
+      if (
+        !snapshot ||
+        typeof seq !== "number" ||
+        !Number.isInteger(seq) ||
+        seq < 0
+      )
+        return "";
+      const nodes = snapshot.nodes;
+      if (!nodes) return "";
+      const list =
+        nodes instanceof Map
+          ? nodes.values()
+          : typeof nodes.values === "function"
+            ? nodes.values()
+            : Array.isArray(nodes)
+              ? nodes
+              : [];
+      let hidden = "";
+      for (const node of list) {
+        if (!node || typeof node.key !== "string" || node.key === "") continue;
+        let match = false;
+        if (
+          node.kind === "user" ||
+          node.kind === "steering" ||
+          node.kind === "context" ||
+          node.kind === "turn-trigger"
+        ) {
+          match = Boolean(node.data) && node.data.seq === seq;
+        } else if (node.kind === "assistant-step") {
+          const final = node.data && node.data.finalNode;
+          match = final ? final.seq === seq : node.anchorSeq === seq;
+        }
+        if (!match) continue;
+        if (node.visibility !== "hidden") return node.key;
+        if (!hidden) hidden = node.key;
+      }
+      return hidden;
+    }
+    // Scroll a freshly opened conversation to the message a search hit
+    // quoted. Older history is pulled through the Host session API when the
+    // message sits before the initial window. The chat snapshot maps the
+    // event seq to the node key rendered as data-chat-node-key.
+    let locateGeneration = 0;
+    function pause(ms) {
+      return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+    function cssEscape(value) {
+      if (typeof CSS !== "undefined" && typeof CSS.escape === "function")
+        return CSS.escape(value);
+      return String(value).replace(/["\\]/g, "\\$&");
+    }
+    function conversationRoot(sessionId) {
+      if (typeof document === "undefined") return null;
+      const nodes = document.querySelectorAll("[data-conversation-session]");
+      for (const node of nodes) {
+        if (node.getAttribute("data-conversation-session") === sessionId)
+          return node;
+      }
+      return null;
+    }
+    function hiddenAncestor(element, root) {
+      let current = element;
+      while (current && current !== root) {
+        if (
+          current.hidden === true ||
+          (typeof current.hasAttribute === "function" &&
+            current.hasAttribute("hidden"))
+        )
+          return current;
+        current = current.parentElement;
+      }
+      return null;
+    }
+    function clearHighlight() {
+      if (typeof CSS === "undefined" || !CSS || !CSS.highlights) return;
+      try {
+        CSS.highlights.delete("gp-find-hit");
+      } catch {}
+    }
+    function highlightTermsIn(element, query) {
+      if (
+        typeof document === "undefined" ||
+        typeof Highlight === "undefined" ||
+        typeof CSS === "undefined" ||
+        !CSS ||
+        !CSS.highlights
+      )
+        return null;
+      const terms = String(query || "")
+        .toLowerCase()
+        .split(/[\s\u3000]+/u)
+        .filter(Boolean);
+      if (terms.length === 0) return null;
+      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+      const ranges = [];
+      let textNode = walker.nextNode();
+      while (textNode && ranges.length < 200) {
+        const value = textNode.nodeValue || "";
+        const lower = value.toLowerCase();
+        for (const term of terms) {
+          let at = lower.indexOf(term);
+          while (at >= 0 && ranges.length < 200) {
+            const range = document.createRange();
+            range.setStart(textNode, at);
+            range.setEnd(textNode, at + term.length);
+            ranges.push(range);
+            at = lower.indexOf(term, at + term.length);
+          }
+        }
+        textNode = walker.nextNode();
+      }
+      if (ranges.length === 0) return null;
+      try {
+        CSS.highlights.set("gp-find-hit", new Highlight(...ranges));
+      } catch {
+        return null;
+      }
+      return ranges[0];
+    }
+    async function locateInConversation(api, id, seq, query) {
+      if (
+        typeof seq !== "number" ||
+        !Number.isInteger(seq) ||
+        seq < 0 ||
+        typeof document === "undefined"
+      )
+        return false;
+      const generation = ++locateGeneration;
+      const active = () => generation === locateGeneration;
+      const deadline = Date.now() + 15000;
+      clearHighlight();
+      let key = "";
+      let lastLoad = 0;
+      while (active() && Date.now() < deadline) {
+        if (Date.now() - lastLoad > 200) {
+          lastLoad = Date.now();
+          try {
+            await api.loadThrough?.(id, seq);
+          } catch {}
+        }
+        try {
+          const found = chatNodeKeyForSeq(api.chatSnapshot?.(id), seq);
+          if (found) {
+            key = found;
+            break;
+          }
+        } catch {}
+        await pause(120);
+      }
+      if (!active() || !key) return false;
+      let element = null;
+      while (active() && Date.now() < deadline) {
+        const root = conversationRoot(id);
+        if (root) {
+          element = root.querySelector(
+            `[data-chat-node-key="${cssEscape(key)}"]`,
+          );
+          if (element) break;
+        }
+        await pause(100);
+      }
+      if (!active() || !element) return false;
+      for (let attempt = 0; attempt < 15; attempt++) {
+        const root = conversationRoot(id);
+        const hidden = root ? hiddenAncestor(element, root) : null;
+        if (!hidden) break;
+        try {
+          hidden.dispatchEvent(new Event("beforematch"));
+        } catch {}
+        const toggle = hidden.parentElement?.querySelector?.(
+          "button[data-turn-process]",
+        );
+        if (toggle && attempt > 3) {
+          try {
+            toggle.click();
+          } catch {}
+        }
+        await pause(100);
+      }
+      if (!active() || !element.isConnected) return false;
+      try {
+        element.scrollIntoView({ block: "center", behavior: "smooth" });
+      } catch {}
+      const range = highlightTermsIn(element, query);
+      if (range && typeof range.getBoundingClientRect === "function") {
+        try {
+          const rect = range.getBoundingClientRect();
+          if (
+            rect &&
+            typeof window !== "undefined" &&
+            window.innerHeight > 0 &&
+            (rect.top < 48 || rect.bottom > window.innerHeight - 48)
+          )
+            window.scrollBy?.({
+              top: rect.top - window.innerHeight / 2,
+              behavior: "smooth",
+            });
+        } catch {}
+      }
+      try {
+        element.setAttribute("data-gp-find-target", "true");
+        setTimeout(() => {
+          try {
+            element.removeAttribute("data-gp-find-target");
+          } catch {}
+        }, 2600);
+      } catch {}
+      return true;
+    }
     function clean(value) {
       const extra = {};
       for (const field of [
@@ -445,6 +661,17 @@ window.__ModuleLoader__.load({
       empty: "Pin a conversation or drag it here",
       emptyRecent: "No conversations in the last 3 working days",
       searchOpen: "Search session titles and messages",
+      findOpen: "Find in this conversation",
+      findPlaceholder: "Find in conversation history",
+      findNone: "No matches",
+      findPrev: "Previous match",
+      findNext: "Next match",
+      findClose: "Close find",
+      findMore: "Load older messages",
+      findLoading: "Loading older messages…",
+      findMoreNone: "No older history is left to load.",
+      findFailed: "Could not load older messages",
+      findHint: "Enter next · Shift+Enter previous · Esc close",
       searchEntry: "Search titles and messages",
       searchPlaceholder: "Search titles or messages",
       searching: "Searching session history…",
@@ -458,6 +685,7 @@ window.__ModuleLoader__.load({
       clearSearch: "Clear search",
       searchMore: "Showing the first {n} results. Narrow your search.",
       searchFailed: "Search failed",
+      restoreFailed: "Restore failed",
       groupSessions: "Title matches",
       groupWorkspaces: "Workspaces",
       groupContent: "Message matches",
@@ -581,6 +809,17 @@ window.__ModuleLoader__.load({
       empty: "置顶会话或拖拽到这里",
       emptyRecent: "最近三个工作日还没有会话活动",
       searchOpen: "搜索会话标题和消息",
+      findOpen: "在会话中查找",
+      findPlaceholder: "在会话历史中查找",
+      findNone: "没有匹配",
+      findPrev: "上一处",
+      findNext: "下一处",
+      findClose: "关闭查找",
+      findMore: "加载更早的消息",
+      findLoading: "正在加载更早的消息…",
+      findMoreNone: "没有更早的历史可以加载了。",
+      findFailed: "加载更早的消息失败",
+      findHint: "Enter 下一处 · Shift+Enter 上一处 · Esc 关闭",
       searchEntry: "搜索标题和消息",
       searchPlaceholder: "搜索标题或消息",
       searching: "正在搜索会话历史…",
@@ -593,6 +832,7 @@ window.__ModuleLoader__.load({
       clearSearch: "清空搜索",
       searchMore: "仅显示前 {n} 条结果，请缩小搜索范围。",
       searchFailed: "搜索失败",
+      restoreFailed: "恢复失败",
       groupSessions: "标题命中",
       groupWorkspaces: "工作区",
       groupContent: "正文命中",
@@ -883,7 +1123,11 @@ window.__ModuleLoader__.load({
 .gp-find-context-pos{font-variant-numeric:tabular-nums}
 .gp-find-context-note{flex-basis:100%;font-size:10.5px;line-height:1.4;color:var(--gp-muted);opacity:.9}
 @container (max-width:270px){.gp-kbd,.gp-tab .gp-count{display:none}.gp-tab{padding-inline:4px}.gp-action{padding-inline:4px}}
-@container (max-width:230px){.gp-tabs{overflow-x:auto}.gp-tab{padding:6px 4px}.gp-header strong{letter-spacing:0}}`;
+@container (max-width:230px){.gp-tabs{overflow-x:auto}.gp-tab{padding:6px 4px}.gp-header strong{letter-spacing:0}}
+[data-chat-node-key][data-gp-find-target=true]{animation:gp-find-message-flash 2.6s ease-out;border-radius:10px}
+@keyframes gp-find-message-flash{0%,55%{background:rgba(59,130,246,.22)}100%{background:transparent}}
+::highlight(gp-find-hit){background-color:rgba(250,204,21,.42);color:inherit}
+@media (prefers-reduced-motion:reduce){[data-chat-node-key][data-gp-find-target=true]{animation:none;outline:2px solid rgba(59,130,246,.8);outline-offset:-2px}}`;
     function Browser(p) {
       const canPickDirectory =
         p.useRemoteAccess?.("directoryPicker/pick") ?? false;
@@ -935,12 +1179,14 @@ window.__ModuleLoader__.load({
         [flash, setFlash] = React.useState(null),
         [flashWorkspace, setFlashWorkspace] = React.useState(null),
         [notice, setNotice] = React.useState(""),
+        [restoreError, setRestoreError] = React.useState(""),
         // Local calendar day; the Recent section is rebuilt when it changes.
         [day, setDay] = React.useState(() => dayKey(Date.now()));
       const findInput = React.useRef(null),
         findTrigger = React.useRef(null),
         findDialog = React.useRef(null),
         findComposing = React.useRef(false),
+        restorePending = React.useRef(""),
         scrollBox = React.useRef(null),
         foldAnchor = React.useRef(null);
       // Collapsing removes rows, so keep the clicked header at the same
@@ -2121,8 +2367,11 @@ window.__ModuleLoader__.load({
       function jumpFindContext() {
         const current = findContext;
         if (!current) return;
-        closeFind();
-        api.open(current.id);
+        openResult({
+          id: current.id,
+          seq: findContext.seq,
+          query: findContext.query,
+        });
       }
       React.useEffect(() => {
         if (findContext && findContext.query !== searchText) closeFindContext();
@@ -2284,6 +2533,7 @@ window.__ModuleLoader__.load({
                 archived: false,
                 hostTitle: "",
                 hostCwd: "",
+                seq: null,
               });
             return entries.get(id);
           };
@@ -2303,6 +2553,8 @@ window.__ModuleLoader__.load({
           entry.bodyHit = entry.bodyHit || flags.body;
           entry.hostTitle = item.title || entry.hostTitle;
           entry.hostCwd = item.cwd || entry.hostCwd;
+          if (entry.seq === null && Number.isInteger(item.seq) && item.seq >= 0)
+            entry.seq = item.seq;
           const updated = Number(item.updatedAt);
           if (Number.isFinite(updated) && updated > entry.updatedAt)
             entry.updatedAt = updated;
@@ -2475,6 +2727,7 @@ window.__ModuleLoader__.load({
         closeFindContext();
         setSearchFilters((value) => ({ ...value, open: false }));
         setFindTab("all");
+        setRestoreError("");
         setFind({ query: "", active: 0 });
       }
       function closeFind() {
@@ -2482,13 +2735,61 @@ window.__ModuleLoader__.load({
         setFind(null);
         setHits(null);
         setFindTab("all");
+        setRestoreError("");
         findTrigger.current?.focus?.();
       }
-      function openResult(id) {
-        closeFindContext();
-        setFind(null);
-        setHits(null);
-        api.open(id);
+      function openResult(row) {
+        const id = typeof row === "string" ? row : row?.id;
+        if (!id) return;
+        const seq =
+          typeof row?.seq === "number" && Number.isInteger(row.seq)
+            ? row.seq
+            : null;
+        const query = row?.query || searchText;
+        const openAndLocate = () => {
+          // Any open invalidates an older pending locate. A title-only hit has
+          // no target seq, so it simply opens the conversation normally.
+          locateGeneration += 1;
+          const generation = locateGeneration;
+          api.open(id);
+          if (seq === null) return;
+          // Defer one task so the click that closed the palette has finished
+          // before the new conversation binds; name still checks the
+          // generation so a later open cancels a stale jump.
+          setTimeout(() => {
+            if (generation !== locateGeneration) return;
+            locateInConversation(api, id, seq, query).catch(() => {});
+          }, 0);
+        };
+        if (!archives.has(id)) {
+          closeFind();
+          openAndLocate();
+          return;
+        }
+        if (restorePending.current) return;
+        // An archived conversation cannot be opened directly: the host's
+        // openSession would create a new blank conversation. Restore it to
+        // its workspace first, then open it. Keep the palette open with the
+        // failure if the restore is rejected.
+        restorePending.current = id;
+        setRestoreError("");
+        Promise.resolve()
+          .then(() => api.restore(id))
+          .then(
+            () => {
+              restorePending.current = "";
+              if (!mounted.current) return;
+              closeFind();
+              openAndLocate();
+            },
+            (reason) => {
+              restorePending.current = "";
+              if (!mounted.current) return;
+              setRestoreError(
+                t("restoreFailed") + ": " + String(reason?.message || reason),
+              );
+            },
+          );
       }
       function locateCurrent() {
         if (!active) return;
@@ -2531,14 +2832,9 @@ window.__ModuleLoader__.load({
           e.stopPropagation();
           openFindRef.current();
         }
-        function onOpen() {
-          openFindRef.current();
-        }
         window.addEventListener("keydown", onKey, true);
-        window.addEventListener(SEARCH_OPEN_EVENT, onOpen);
         return () => {
           window.removeEventListener("keydown", onKey, true);
-          window.removeEventListener(SEARCH_OPEN_EVENT, onOpen);
         };
       }, []);
       function findKeys(e) {
@@ -2585,7 +2881,7 @@ window.__ModuleLoader__.load({
           const row = rows[Math.min(active, Math.max(0, rows.length - 1))];
           if (row) {
             e.preventDefault();
-            openResult(row.id);
+            openResult(row);
           }
         }
       }
@@ -4213,8 +4509,9 @@ window.__ModuleLoader__.load({
                       .replace("{i}", String(hits.indexed))
                       .replace("{n}", String(hits.total))
                   : t("searchIndexingFirst");
-              const statusText =
-                pending && shown.length === 0
+              const statusText = restoreError
+                ? restoreError
+                : pending && shown.length === 0
                   ? t("searching")
                   : failed
                     ? t("searchFailed") + ": " + failed
@@ -4275,8 +4572,10 @@ window.__ModuleLoader__.load({
                     onCompositionEnd: () => {
                       findComposing.current = false;
                     },
-                    onChange: (e) =>
-                      setFind({ ...find, query: e.target.value, active: 0 }),
+                    onChange: (e) => {
+                      setRestoreError("");
+                      setFind({ ...find, query: e.target.value, active: 0 });
+                    },
                   }),
                   searchText !== ""
                     ? h(
@@ -4288,6 +4587,7 @@ window.__ModuleLoader__.load({
                           "aria-label": t("clearSearch"),
                           onClick: () => {
                             findInput.current?.focus?.();
+                            setRestoreError("");
                             setFind({ ...find, query: "", active: 0 });
                           },
                         },
@@ -4717,7 +5017,7 @@ window.__ModuleLoader__.load({
                                   i === active ? "true" : undefined,
                                 className: "gp-find-row",
                                 title: row.title,
-                                onClick: () => openResult(row.id),
+                                onClick: () => openResult(row),
                               },
                               h(
                                 "span",
@@ -4978,28 +5278,359 @@ window.__ModuleLoader__.load({
           ),
       );
     }
-    // ---- Search entry point ------------------------------------------------
-    // There is exactly one search surface: the sidebar palette, backed by the
-    // Host's global index over every stored conversation (titles and message
-    // text). The conversation header only keeps a button that asks
-    // the sidebar to open that palette, so no transcript-only search exists
-    // that could disagree with the global one.
-    const TRIGGER_CSS = `.gp-find-open{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer}.gp-find-open:hover{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}`;
+    // Two search surfaces: the sidebar palette searches the Host-backed index
+    // over every stored conversation (titles and message text); the
+    // conversation header find bar searches only the open conversation's
+    // rendered transcript and can page older history in through the Host.
+    const LOCAL_FIND_CSS = `.gp-find-open{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer}.gp-find-open:hover{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}
+.gp-local-find{position:fixed;top:56px;right:24px;z-index:70;display:flex;flex-wrap:wrap;align-items:center;gap:4px;width:min(330px,calc(100vw - 16px));padding:8px;border:1px solid var(--dsw-alias-border-l3);border-radius:10px;background:var(--dsw-alias-bg-overlay);box-shadow:0 10px 30px rgba(0,0,0,.22);color:var(--dsw-alias-label-primary);font-size:12px}
+.gp-local-find input{flex:1;min-width:0;height:28px;padding:0 8px;border:1px solid var(--dsw-alias-border-l3);border-radius:7px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;outline:none}
+.gp-local-find input:focus{border-color:var(--dsw-alias-brand-primary,Highlight)}
+.gp-local-find-btn{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;font:inherit;font-size:12px}
+.gp-local-find-btn:hover:enabled{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}
+.gp-local-find-btn:disabled{opacity:.4;cursor:default}
+.gp-local-find-count{min-width:48px;padding:0 4px;text-align:center;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-secondary);font-size:11px;white-space:nowrap}
+.gp-local-find-note,.gp-local-find-hint{flex-basis:100%;font-size:11px;color:var(--dsw-alias-label-secondary)}
+.gp-local-find-more{width:auto;height:24px;padding:0 9px;border:1px solid var(--dsw-alias-border-l3);border-radius:999px;font-size:11px;color:var(--dsw-alias-label-secondary)}
+.gp-local-find-more:hover:enabled{border-color:var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary)}
+::highlight(gp-local-hit){background-color:rgba(250,204,21,.42);color:inherit}
+::highlight(gp-local-current){background-color:rgba(249,115,22,.78);color:#111}`;
 
-    function SearchTrigger(p) {
-      const { t } = p;
+    // Case-insensitive, non-overlapping hits in display order.
+    function findMatches(text, query) {
+      const haystack = String(text).toLowerCase(),
+        needle = String(query).toLowerCase(),
+        out = [];
+      if (!needle) return out;
+      let at = haystack.indexOf(needle);
+      while (at !== -1) {
+        out.push(at);
+        at = haystack.indexOf(needle, at + needle.length);
+      }
+      return out;
+    }
+
+    function stepMatch(index, total, delta) {
+      if (!total) return 0;
+      return (((index + delta) % total) + total) % total;
+    }
+
+    function localFindRegistry() {
+      return typeof Highlight === "function" &&
+        typeof CSS !== "undefined" &&
+        CSS &&
+        CSS.highlights
+        ? CSS.highlights
+        : null;
+    }
+
+    function clearLocalFindHighlights() {
+      const registry = localFindRegistry();
+      if (!registry) return;
+      try {
+        registry.delete("gp-local-hit");
+        registry.delete("gp-local-current");
+      } catch {}
+    }
+
+    function localTranscriptRoot(sessionId) {
+      if (typeof document === "undefined") return null;
+      const root = conversationRoot(sessionId);
+      if (root) {
+        return (
+          root.querySelector?.("[data-chat-flow]") ||
+          root.querySelector?.('[data-slot="conversation.chat.flow"]') ||
+          root
+        );
+      }
+      return (
+        document.querySelector?.('[data-slot="conversation.chat.flow"]') ||
+        document.querySelector?.("[data-chat-flow]") ||
+        null
+      );
+    }
+
+    function localTranscriptLength(sessionId) {
+      const root = localTranscriptRoot(sessionId);
+      return root ? String(root.textContent || "").length : 0;
+    }
+
+    function collectLocalMatches(sessionId, query, limit = 300) {
+      const root = localTranscriptRoot(sessionId);
+      if (!root || typeof document === "undefined" || !query) return [];
+      const ranges = [];
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      for (
+        let node = walker.nextNode();
+        node && ranges.length < limit;
+        node = walker.nextNode()
+      ) {
+        const parent = node.parentElement;
+        if (!parent) continue;
+        const tag = String(parent.tagName || "").toUpperCase();
+        if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT") continue;
+        if (!String(node.data || "").trim()) continue;
+        if (parent.closest?.("[data-gp-find-ui]")) continue;
+        for (const at of findMatches(node.data, query)) {
+          const range = document.createRange();
+          range.setStart(node, at);
+          range.setEnd(node, at + query.length);
+          ranges.push(range);
+          if (ranges.length >= limit) break;
+        }
+      }
+      return ranges;
+    }
+
+    function paintLocalFindHighlights(ranges, index) {
+      const registry = localFindRegistry();
+      if (!registry) return;
+      try {
+        registry.set("gp-local-hit", new Highlight(...ranges));
+        registry.set(
+          "gp-local-current",
+          ranges[index] ? new Highlight(ranges[index]) : new Highlight(),
+        );
+      } catch {
+        clearLocalFindHighlights();
+      }
+    }
+
+    function nextLocalFindPaint() {
+      return new Promise((resolve) => {
+        if (typeof requestAnimationFrame !== "function") {
+          setTimeout(resolve, 50);
+          return;
+        }
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+      });
+    }
+
+    function scrollLocalRangeIntoView(sessionId, range) {
+      if (!range || typeof document === "undefined") return;
+      const node = range.startContainer;
+      const element =
+        node?.parentElement ||
+        (node && node.nodeType === 3 ? node.parentNode : node);
+      const target = element?.closest?.("[data-chat-node-key]") || element;
+      if (!target || typeof target.scrollIntoView !== "function") return;
+      const root = conversationRoot(sessionId);
+      const hidden = root ? hiddenAncestor(target, root) : null;
+      if (hidden) {
+        try {
+          hidden.dispatchEvent(new Event("beforematch"));
+        } catch {}
+      }
+      try {
+        target.scrollIntoView({ block: "center", behavior: "smooth" });
+      } catch {}
+      if (hidden && typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          try {
+            target.scrollIntoView({ block: "center", behavior: "smooth" });
+          } catch {}
+        });
+      }
+    }
+
+    function SessionFind(p) {
+      const { t, api, sessionId } = p,
+        anchor = React.useRef(null),
+        field = React.useRef(null),
+        ranges = React.useRef([]),
+        indexRef = React.useRef(0),
+        openRef = React.useRef(false);
+      const [open, setOpen] = React.useState(false),
+        [query, setQuery] = React.useState(""),
+        [match, setMatch] = React.useState({ total: 0, index: 0 }),
+        [note, setNote] = React.useState(""),
+        [tick, setTick] = React.useState(0),
+        [box, setBox] = React.useState(null);
+      openRef.current = open;
+
+      function paint(index, scroll = true) {
+        const total = ranges.current.length;
+        if (!total) {
+          clearLocalFindHighlights();
+          indexRef.current = 0;
+          setMatch({ total: 0, index: 0 });
+          return;
+        }
+        const at = stepMatch(index, total, 0);
+        indexRef.current = at;
+        setMatch({ total, index: at });
+        paintLocalFindHighlights(ranges.current, at);
+        if (scroll) scrollLocalRangeIntoView(sessionId, ranges.current[at]);
+      }
+
+      function close() {
+        setOpen(false);
+        ranges.current = [];
+        indexRef.current = 0;
+        setMatch({ total: 0, index: 0 });
+        setNote("");
+        clearLocalFindHighlights();
+      }
+
+      function show() {
+        const el = anchor.current;
+        if (el && typeof el.getBoundingClientRect === "function") {
+          const rect = el.getBoundingClientRect();
+          setBox({
+            top: Math.round((rect.bottom || 52) + 6),
+            right: Math.max(
+              8,
+              Math.round((window.innerWidth || 1200) - (rect.right || 0)),
+            ),
+          });
+        }
+        setOpen(true);
+        if (typeof requestAnimationFrame === "function")
+          requestAnimationFrame(() => {
+            field.current?.focus?.();
+            field.current?.select?.();
+          });
+      }
+
+      React.useEffect(() => {
+        if (!open) return;
+        const term = query.trim();
+        if (!term) {
+          ranges.current = [];
+          indexRef.current = 0;
+          setMatch({ total: 0, index: 0 });
+          clearLocalFindHighlights();
+          return;
+        }
+        const timer = setTimeout(() => {
+          ranges.current = collectLocalMatches(sessionId, term, 300);
+          paint(0);
+        }, 140);
+        return () => clearTimeout(timer);
+      }, [open, query, tick, sessionId]);
+
+      React.useEffect(() => {
+        if (!open) return;
+        function onKey(e) {
+          if (e.key === "Escape") {
+            e.preventDefault?.();
+            e.stopPropagation?.();
+            close();
+          }
+        }
+        window.addEventListener("keydown", onKey, true);
+        return () => window.removeEventListener("keydown", onKey, true);
+      }, [open]);
+
+      async function loadOlder() {
+        setNote(t("findLoading"));
+        const before = localTranscriptLength(sessionId);
+        try {
+          await api?.loadOlder?.(sessionId);
+          await nextLocalFindPaint();
+          setTick((n) => n + 1);
+          setNote(
+            localTranscriptLength(sessionId) === before
+              ? t("findMoreNone")
+              : "",
+          );
+        } catch (e) {
+          setNote(`${t("findFailed")}: ${e?.message ?? e}`);
+        }
+      }
+
       return h(
-        "button",
-        {
-          type: "button",
-          className: "gp-find-open",
-          title: t("searchOpen"),
-          "aria-label": t("searchOpen"),
-          onClick: () => {
-            window.dispatchEvent(new Event(SEARCH_OPEN_EVENT));
+        React.Fragment,
+        null,
+        h(
+          "button",
+          {
+            ref: anchor,
+            type: "button",
+            className: "gp-find-open",
+            title: t("findOpen"),
+            "aria-label": t("findOpen"),
+            "aria-expanded": open,
+            onClick: () => (openRef.current ? close() : show()),
           },
-        },
-        searchIcon(),
+          searchIcon(),
+        ),
+        open &&
+          h(
+            "div",
+            {
+              className: "gp-local-find",
+              "data-gp-find-ui": "",
+              role: "dialog",
+              "aria-label": t("findOpen"),
+              style: box ?? undefined,
+            },
+            h("input", {
+              ref: field,
+              type: "search",
+              value: query,
+              placeholder: t("findPlaceholder"),
+              "aria-label": t("findPlaceholder"),
+              onChange: (e) => setQuery(e.currentTarget.value),
+              onKeyDown: (e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  paint(indexRef.current + (e.shiftKey ? -1 : 1));
+                }
+              },
+            }),
+            h(
+              "span",
+              { className: "gp-local-find-count", "aria-live": "polite" },
+              match.total ? `${match.index + 1}/${match.total}` : t("findNone"),
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                className: "gp-local-find-btn",
+                title: t("findPrev"),
+                "aria-label": t("findPrev"),
+                disabled: match.total === 0,
+                onClick: () => paint(indexRef.current - 1),
+              },
+              "↑",
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                className: "gp-local-find-btn",
+                title: t("findNext"),
+                "aria-label": t("findNext"),
+                disabled: match.total === 0,
+                onClick: () => paint(indexRef.current + 1),
+              },
+              "↓",
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                className: "gp-local-find-btn",
+                title: t("findClose"),
+                "aria-label": t("findClose"),
+                onClick: close,
+              },
+              "✕",
+            ),
+            note ? h("div", { className: "gp-local-find-note" }, note) : null,
+            h(
+              "button",
+              {
+                type: "button",
+                className: "gp-local-find-btn gp-local-find-more",
+                onClick: loadOlder,
+              },
+              t("findMore"),
+            ),
+            h("div", { className: "gp-local-find-hint" }, t("findHint")),
+          ),
       );
     }
 
@@ -5015,6 +5646,7 @@ window.__ModuleLoader__.load({
         "remoteAccess",
         "uiSession",
         "uiSession.sessionStatus",
+        "uiConversation",
       ],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register("local.globalPins", { en, zh }));
@@ -5027,7 +5659,7 @@ window.__ModuleLoader__.load({
           ) {
             const style = document.createElement("style");
             style.setAttribute("data-plugin-css", "local-global-pins-find");
-            style.textContent = TRIGGER_CSS;
+            style.textContent = LOCAL_FIND_CSS;
             document.head.append(style);
           }
           return () => {
@@ -5043,8 +5675,20 @@ window.__ModuleLoader__.load({
               id: "local-global-pins-find",
               order: -20,
               locale: "local.globalPins",
+              inject: () => ({
+                api: {
+                  loadOlder: async (sessionId) => {
+                    const binding = ctx.sessions.binding(sessionId);
+                    if (
+                      binding &&
+                      typeof binding.session?.loadOlder === "function"
+                    )
+                      await binding.session.loadOlder();
+                  },
+                },
+              }),
             },
-            SearchTrigger,
+            SessionFind,
           ),
         );
         ctx.slots.inject("sidebar.workspaces", () =>
@@ -5070,6 +5714,31 @@ window.__ModuleLoader__.load({
                       signal,
                     ),
                   open: (id) => ctx.uiWorkspace.openSession(id),
+                  // Resolve the chat view snapshot for the currently bound
+                  // session; the Locate flow maps a searched event seq to the
+                  // rendered [data-chat-node-key] row with it.
+                  chatSnapshot: (id) => {
+                    try {
+                      const binding = ctx.sessions.binding(id);
+                      if (!binding) return null;
+                      return ctx.uiConversation
+                        .binding(binding)
+                        .target("chat")
+                        .getSnapshot();
+                    } catch {
+                      return null;
+                    }
+                  },
+                  // Page older history in through the Host session API until
+                  // the matched message is materialized in the window.
+                  loadThrough: async (id, seq) => {
+                    try {
+                      const binding = ctx.sessions.binding(id);
+                      const session = binding?.session;
+                      if (session && typeof session.loadThrough === "function")
+                        await session.loadThrough(seq);
+                    } catch {}
+                  },
                   searchContent: async (query, signal, ids) => {
                     // `ids === null` keeps the original GET search. An array
                     // (including an empty one) asks the Host to restrict the
@@ -5207,6 +5876,9 @@ window.__ModuleLoader__.load({
         includesAllTerms,
         titleRelevance,
         searchMatchFlags,
+        chatNodeKeyForSeq,
+        findMatches,
+        stepMatch,
       },
     };
   },

@@ -155,12 +155,17 @@ function setup({
   rename = async () => ({ ok: true }),
   search = async () => ({ state: "ready", items: [], truncated: false }),
   archive = null,
+  restore = async () => {},
   archived = [],
   allowSession = () => true,
   readingReady = true,
   mark = async () => {},
   fork = async () => "fork",
   copyText = async () => {},
+  chatSnapshot = () => null,
+  loadThrough = async () => {},
+  sessionsBinding = () => undefined,
+  document = undefined,
 } = {}) {
   let component,
     plugin,
@@ -301,6 +306,7 @@ function setup({
     AbortController,
     setTimeout,
     clearTimeout,
+    ...(document === undefined ? {} : { document }),
   };
   // The client runs as a sandboxed script with the same globals a browser tab
   // gives it: fetch talks to the Host search route, window.localStorage keeps
@@ -323,7 +329,15 @@ function setup({
         return fork(id, options);
       },
     },
-    sessions: {},
+    sessions: { binding: (id) => sessionsBinding(id) },
+    uiConversation: {
+      binding: () => ({
+        target: (name) =>
+          name === "chat"
+            ? { getSnapshot: () => chatSnapshot() }
+            : { getSnapshot: () => null },
+      }),
+    },
     workspaces: {
       create: async ({ path }) => {
         workspaceCreated(path);
@@ -410,6 +424,9 @@ function setup({
   const unpinCalls = [];
   const pinCalls = [];
   const archiveCalls = [];
+  const restoreCalls = [];
+  const loadThroughCalls = [];
+  const snapshotCalls = [];
   const ws = {
     phase: "ready",
     state: "idle",
@@ -439,6 +456,14 @@ function setup({
       select(injected.hooks.readingReady.getSnapshot()),
     api: {
       ...injected.api,
+      loadThrough: async (id, seq) => {
+        loadThroughCalls.push([id, seq]);
+        await loadThrough(id, seq);
+      },
+      chatSnapshot: (id) => {
+        snapshotCalls.push(id);
+        return chatSnapshot(id);
+      },
       unpin: async (id) => {
         unpinCalls.push(id);
       },
@@ -452,6 +477,12 @@ function setup({
         archiveCalls.push(args);
         if (archive) return archive(...args);
         return injected.api.archive(...args);
+      },
+      restore: async (id) => {
+        restoreCalls.push(id);
+        await restore(id);
+        ws.archivedSessionIds = ws.archivedSessionIds.filter((x) => x !== id);
+        render();
       },
     },
   };
@@ -510,6 +541,9 @@ function setup({
     unpinCalls,
     pinCalls,
     archiveCalls,
+    restoreCalls,
+    loadThroughCalls,
+    snapshotCalls,
     renameCalls,
     openCalls,
     searchCalls,
@@ -2104,6 +2138,96 @@ test("search reports failures, empty results and archived hits", async () => {
   }
 });
 
+test("opening an archived search hit restores it to the workspace before opening", async () => {
+  const order = [];
+  let f;
+  f = setup({
+    ids: ["a", "g"],
+    pinned: [],
+    archived: ["g"],
+    restore: async (id) => {
+      order.push("restore:" + id);
+      assert.deepEqual(
+        f.openCalls,
+        [],
+        "the archived conversation is not opened before the restore completes",
+      );
+    },
+    search: async () => ({
+      state: "ready",
+      items: [{ sessionId: "g", snippet: "archived alpha" }],
+      truncated: false,
+    }),
+  });
+  f.list.byId.g.title = "Gamma";
+  try {
+    openFind(f);
+    findInput(f).props.onChange({ target: { value: "gam" } });
+    f.render();
+    await wait(SEARCH_WAIT);
+    await settle(f);
+    assert.deepEqual(
+      findRows(f).map((n) => n.props.key),
+      ["g"],
+    );
+    f.find((n) => n.props.className === "gp-find-row").props.onClick();
+    await settle(f);
+    await settle(f);
+    assert.deepEqual(f.restoreCalls, ["g"]);
+    assert.deepEqual(order, ["restore:g"]);
+    assert.deepEqual(f.openCalls, ["g"]);
+    assert.deepEqual(f.ws.archivedSessionIds, []);
+    assert.equal(
+      f.nodes().some((n) => n.type === "dialog"),
+      false,
+      "the palette closes once the restored conversation is open",
+    );
+  } finally {
+    f.dispose();
+  }
+});
+
+test("a failed restore keeps the palette open with the Host reason", async () => {
+  const f = setup({
+    ids: ["a", "g"],
+    pinned: [],
+    archived: ["g"],
+    restore: async () => {
+      throw new Error("restore rejected by host");
+    },
+    search: async () => ({
+      state: "ready",
+      items: [{ sessionId: "g", snippet: "archived alpha" }],
+      truncated: false,
+    }),
+  });
+  f.list.byId.g.title = "Gamma";
+  try {
+    openFind(f);
+    findInput(f).props.onChange({ target: { value: "gam" } });
+    f.render();
+    await wait(SEARCH_WAIT);
+    await settle(f);
+    f.find((n) => n.props.className === "gp-find-row").props.onClick();
+    await settle(f);
+    await settle(f);
+    assert.deepEqual(
+      f.openCalls,
+      [],
+      "the archived hit is not opened directly",
+    );
+    assert.ok(
+      f.nodes().some((n) => n.type === "dialog"),
+      "the palette stays open so the user can retry",
+    );
+    const status = f.find((n) => n.props.className === "gp-find-status");
+    assert.match(text(status), /restoreFailed/);
+    assert.match(text(status), /restore rejected by host/);
+  } finally {
+    f.dispose();
+  }
+});
+
 test("a building index reports progress and keeps name matches usable", async () => {
   let calls = 0;
   const f = setup({
@@ -3191,15 +3315,23 @@ test("only the Cmd/Ctrl+F chord opens the palette", () => {
   }
 });
 
-test("the header button and Cmd/Ctrl+F reach the same palette", () => {
-  const f = setup({ ids: ["a"], pinned: [] });
+test("Cmd/Ctrl+F opens the global palette", () => {
+  const f = setup({ ids: ["a", "b", "c"], pinned: [] });
   try {
-    f.openFromWindow();
-    assert.deepEqual(f.dispatched(), ["global-pins:search-open"]);
-    const first = f.find((node) => node.props.className === "gp-find-input");
-    assert.ok(first);
-    // Re-opening while it is already open keeps the same field instead of
-    // rebuilding the overlay and losing the typed query.
+    f.key({ key: "f", metaKey: true });
+    assert.ok(
+      f.find((node) => node.props.className === "gp-find-input"),
+      "the shortcut opens the global palette",
+    );
+  } finally {
+    f.dispose();
+  }
+});
+
+test("Cmd/Ctrl+F re-opens the global palette without rebuilding it", () => {
+  const f = setup({ ids: ["a", "b", "c"], pinned: [] });
+  try {
+    f.key({ key: "f", metaKey: true });
     const field = f.find((node) => node.props.className === "gp-find-input");
     field.props.onChange({ target: { value: "hello" } });
     f.render();
@@ -3559,6 +3691,7 @@ function advancedSearchHarness({
       openWorkspace: async () => {},
       startSession() {},
       pickDirectory: async () => null,
+      restore: async () => {},
     },
     sessions: {},
     workspaces: { create: async () => ({ workspaceId: "w" }) },
@@ -3926,6 +4059,91 @@ test("match context renders the window, steps, copies and opens the conversation
       f.nodes().some((node) => node.type === "dialog"),
       false,
       "the palette closes",
+    );
+  } finally {
+    f.dispose();
+  }
+});
+
+test("opening a message search hit loads history, scrolls to the node and marks it", async () => {
+  const element = {
+    isConnected: true,
+    hidden: false,
+    parentElement: null,
+    attrs: new Map(),
+    scrolled: 0,
+    scrollIntoView() {
+      this.scrolled += 1;
+    },
+    hasAttribute(name) {
+      return this.attrs.has(name);
+    },
+    setAttribute(name, value) {
+      this.attrs.set(name, value);
+    },
+    removeAttribute(name) {
+      this.attrs.delete(name);
+    },
+  };
+  const root = {
+    hidden: false,
+    getAttribute: (name) => (name === "data-conversation-session" ? "g" : null),
+    querySelector: (selector) => (selector.includes("u1") ? element : null),
+    hasAttribute: () => false,
+  };
+  element.parentElement = root;
+  const document = {
+    querySelector: () => null,
+    querySelectorAll: (selector) =>
+      selector === "[data-conversation-session]" ? [root] : [],
+    createElement: () => ({ setAttribute() {}, textContent: "" }),
+    head: { append() {} },
+    createTreeWalker: () => ({ nextNode: () => null }),
+  };
+  const f = setup({
+    ids: ["a", "g"],
+    pinned: [],
+    search: async () => ({
+      state: "ready",
+      items: [
+        {
+          sessionId: "g",
+          snippet: "alpha target",
+          match: "body",
+          seq: 11,
+        },
+      ],
+      truncated: false,
+    }),
+    document,
+    chatSnapshot: () => ({
+      nodes: [
+        { key: "u1", kind: "user", visibility: "visible", data: { seq: 11 } },
+      ],
+    }),
+    loadThrough: async (id, seq) => {
+      assert.deepEqual(f.openCalls, ["g"], "loaded history after opening");
+    },
+  });
+  try {
+    openFind(f);
+    findInput(f).props.onChange({ target: { value: "alpha" } });
+    f.render();
+    await wait(SEARCH_WAIT);
+    await settle(f);
+    const row = f.find((n) => n.props.className === "gp-find-row");
+    row.props.onClick();
+    await wait(180);
+    f.render();
+    assert.deepEqual(f.openCalls, ["g"]);
+    assert.deepEqual(f.loadThroughCalls, [["g", 11]]);
+    assert.ok(f.snapshotCalls.length >= 1, "chat snapshot was queried");
+    assert.equal(element.scrolled, 1, "target message scrolled into view");
+    assert.equal(element.attrs.get("data-gp-find-target"), "true");
+    assert.equal(
+      f.nodes().some((n) => n.type === "dialog"),
+      false,
+      "palette closed after the hit opened",
     );
   } finally {
     f.dispose();

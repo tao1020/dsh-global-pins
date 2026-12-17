@@ -35,6 +35,7 @@ const {
   includesAllTerms,
   titleRelevance,
   searchMatchFlags,
+  chatNodeKeyForSeq,
 } = plugin.test;
 test("new pins prepend; unpin then repin regains first place", () => {
   assert.deepEqual(plain(reconcilePins(["new", "a", "b"], ["b", "a"])), [
@@ -254,4 +255,57 @@ test("match kinds map to title, message and mixed categories", () => {
     { title: false, body: true },
     "a payload without match or hits is treated as a content hit",
   );
+});
+
+test("chat nodes map a search hit seq to the rendered node key", () => {
+  const nodes = [
+    { key: "user:a", kind: "user", visibility: "visible", data: { seq: 10 } },
+    {
+      key: "steer:b",
+      kind: "steering",
+      visibility: "visible",
+      data: { seq: 11 },
+    },
+    {
+      key: "assistant:1:2",
+      kind: "assistant-step",
+      visibility: "visible",
+      anchorSeq: 99,
+      data: { finalNode: { seq: 12 } },
+    },
+    {
+      key: "assistant:1:3",
+      kind: "assistant-step",
+      visibility: "visible",
+      anchorSeq: 13,
+      data: { status: "running" },
+    },
+    {
+      key: "assistant:hidden",
+      kind: "assistant-step",
+      visibility: "hidden",
+      anchorSeq: 14,
+      data: { finalNode: { seq: 14 } },
+    },
+    { key: "other", kind: "command", visibility: "visible", data: {} },
+  ];
+  // Map-like values() source and a plain array snapshot both resolve.
+  const snapshot = { nodes };
+  assert.equal(chatNodeKeyForSeq(snapshot, 10), "user:a");
+  assert.equal(chatNodeKeyForSeq(snapshot, 11), "steer:b");
+  assert.equal(chatNodeKeyForSeq(snapshot, 12), "assistant:1:2");
+  assert.equal(chatNodeKeyForSeq(snapshot, 13), "assistant:1:3");
+  assert.equal(
+    chatNodeKeyForSeq(snapshot, 14),
+    "assistant:hidden",
+    "a hidden node is returned as a fallback so the caller can reveal it",
+  );
+  assert.equal(chatNodeKeyForSeq(snapshot, 99), "");
+  assert.equal(
+    chatNodeKeyForSeq({ nodes: new Map(nodes.map((n) => [n.key, n])) }, 10),
+    "user:a",
+  );
+  assert.equal(chatNodeKeyForSeq(null, 10), "");
+  assert.equal(chatNodeKeyForSeq(snapshot, -1), "");
+  assert.equal(chatNodeKeyForSeq(snapshot, 1.5), "");
 });
