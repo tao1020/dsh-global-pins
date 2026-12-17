@@ -3,17 +3,18 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 
-// The conversation header no longer owns a search of its own. It renders one
-// button that asks the sidebar palette to open, so the plugin has exactly one
-// search surface: the Host-backed global index. This harness mounts only that
-// header component, so it needs nothing beyond a dispatchEvent to observe.
+// The conversation header keeps a find bar for the open conversation only. It
+// searches the rendered transcript, paints matches with the CSS Custom
+// Highlight API, and pages older history through the Host session API. This
+// harness mounts only that header component.
 function setup() {
-  let plugin, header, messages;
+  let plugin, header, messages, headerApi;
   const hooks = [],
     effects = [],
     dispatched = [];
   let cursor = 0,
-    dirty = false;
+    dirty = false,
+    keyListener = null;
   const React = {
     Fragment: "fragment",
     createElement(type, props, ...children) {
@@ -62,6 +63,30 @@ function setup() {
           dispatched.push(event.type);
           return true;
         },
+        addEventListener: (event, fn) => {
+          if (event === "keydown") keyListener = fn;
+        },
+        removeEventListener: (event) => {
+          if (event === "keydown") keyListener = null;
+        },
+      },
+      document: {
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        createElement: () => ({
+          setAttribute() {},
+          textContent: "",
+        }),
+        head: { append() {} },
+        createTreeWalker: () => ({ nextNode: () => null }),
+        createRange: () => ({ setStart() {}, setEnd() {} }),
+      },
+      NodeFilter: { SHOW_TEXT: 4 },
+      CSS: { highlights: new Map() },
+      Highlight: class {
+        constructor(...ranges) {
+          this.ranges = ranges;
+        }
       },
       Event: class {
         constructor(type) {
@@ -77,7 +102,7 @@ function setup() {
   plugin.apply({
     effect: (fn) => fn(),
     locale: {
-      register: (_namespace, values) => {
+      register: (_ns, values) => {
         messages = values;
         return () => {};
       },
@@ -85,8 +110,10 @@ function setup() {
     slots: {
       inject: (_name, fn) => fn(),
       register: (options, fn) => {
-        if (options.name === "conversation.session.header.utilities")
+        if (options.name === "conversation.session.header.utilities") {
           header = fn;
+          headerApi = options.inject();
+        }
         return () => {};
       },
     },
@@ -95,6 +122,7 @@ function setup() {
   const props = {
     sessionId: "s1",
     t: (key) => messages.en[key] ?? key,
+    api: headerApi.api,
   };
   let tree;
   function render() {
@@ -123,45 +151,60 @@ function setup() {
     nodes,
     messages: messages.en,
     test: plugin.test,
+    api: headerApi.api,
     dispatched: () => [...dispatched],
     clickOpen() {
       find((n) => n.props.className === "gp-find-open").props.onClick();
       render();
     },
+    press(init) {
+      keyListener?.({ preventDefault() {}, stopPropagation() {}, ...init });
+      render();
+    },
   };
 }
 
-test("the header carries one search button and no local find bar", () => {
+test("the header carries one in-conversation find button", () => {
   const f = setup();
   const buttons = f.nodes().filter((n) => n.props.className === "gp-find-open");
   assert.equal(buttons.length, 1);
-  assert.equal(buttons[0].props["aria-label"], f.messages.searchOpen);
-  assert.equal(buttons[0].props.title, f.messages.searchOpen);
+  assert.equal(buttons[0].props["aria-label"], f.messages.findOpen);
+  assert.equal(buttons[0].props["aria-expanded"], false);
   assert.equal(
     f.nodes().some((n) => n.props.role === "dialog"),
     false,
-    "no panel of its own",
+    "the bar starts closed",
   );
 });
 
-test("clicking the header button asks the sidebar palette to open", () => {
+test("the find button opens the local bar and Escape closes it", () => {
   const f = setup();
   f.clickOpen();
-  assert.deepEqual(f.dispatched(), ["global-pins:search-open"]);
+  const button = f.find((n) => n.props.className === "gp-find-open");
+  assert.equal(button.props["aria-expanded"], true);
+  const panel = f.find((n) => n.props.className === "gp-local-find");
+  assert.equal(panel.props.role, "dialog");
+  const count = f.find((n) => n.props.className === "gp-local-find-count");
+  assert.equal(count.children[0], f.messages.findNone);
+  f.press({ key: "Escape" });
+  assert.equal(
+    f.nodes().some((n) => n.props.className === "gp-local-find"),
+    false,
+  );
+  assert.equal(f.dispatched().length, 0, "the global palette is not involved");
 });
 
-test("the transcript search helpers are gone from the test surface", () => {
+test("find matching counts matches and cycles between previous and next", () => {
   const f = setup();
-  assert.equal(f.test.findMatches, undefined);
-  assert.equal(f.test.stepMatch, undefined);
-  for (const key of [
-    "findPlaceholder",
-    "findMore",
-    "findLoading",
-    "findMoreNone",
-    "findFailed",
-    "findHint",
-    "findOpen",
-  ])
-    assert.equal(f.messages[key], undefined, `${key} must be unused`);
+  assert.deepEqual(
+    [...f.test.findMatches("Hello hello world", "hello")],
+    [0, 6],
+  );
+  assert.deepEqual([...f.test.findMatches("aaaa", "aa")], [0, 2]);
+  assert.deepEqual([...f.test.findMatches("abc", "")], []);
+  assert.equal(f.test.stepMatch(0, 3, -1), 2);
+  assert.equal(f.test.stepMatch(2, 3, 1), 0);
+  assert.equal(f.test.stepMatch(5, 0, 1), 0);
+  for (const key of ["findPlaceholder", "findMore", "findLoading", "findHint"])
+    assert.ok(f.messages[key], `${key} must be localized`);
 });
