@@ -1,3 +1,8 @@
+# v1.5.3
+
+- Declare compatibility with DeepSeek Harness 0.4.0-alpha.1 (`engines.dsh: ^0.3.0-rc.4 || ^0.4.0-alpha.1`). No runtime code changes.
+- All 219 automated tests pass on Node 22 against the installed DSH 0.4.0-alpha.1 host packages.
+
 # v1.5.2
 
 - Message search hits now jump straight to the matched message: older history is loaded through the Host session binding, the chat node for the matched event seq is located, collapsed process groups are revealed, and the whole message flashes while matched terms stay highlighted. If the message is not found, the search preview remains available.
