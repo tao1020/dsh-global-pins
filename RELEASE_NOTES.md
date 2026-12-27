@@ -1,3 +1,10 @@
+# v1.6.0
+
+- Find loaded conversations by full session ID or a prefix of at least six characters. Page through local results beyond the first 50 and keep the selection when message hits arrive.
+- Changing the query or selection during archive restoration no longer opens the old result. Retry message search separately from restoration.
+- Use Alt+Up or Alt+Down to move a conversation within its group. Rapid fold changes preserve earlier clicks. History errors are distinct from reaching the oldest message.
+- Tested on Node 22 against DeepSeek Harness 0.4.0-alpha.2. The local search index contains plaintext; keep it private.
+
 # v1.5.3
 
 - Declare compatibility with DeepSeek Harness 0.4.0-alpha.1 (`engines.dsh: ^0.3.0-rc.4 || ^0.4.0-alpha.1`). No runtime code changes.
