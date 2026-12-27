@@ -417,7 +417,54 @@ window.__ModuleLoader__.load({
       }
       return ranges[0];
     }
-    async function locateInConversation(api, id, seq, query) {
+    function navigationApi(ctx) {
+      return {
+        chatSnapshot(id) {
+          const binding = ctx.sessions.binding(id);
+          return binding
+            ? ctx.uiConversation.binding(binding).target("chat").getSnapshot()
+            : null;
+        },
+        async loadThrough(id, seq) {
+          const session = ctx.sessions.binding(id)?.session;
+          await session?.loadThrough?.(seq);
+          return session?.getSnapshot?.()?.historyLoadStatus !== "error";
+        },
+      };
+    }
+    async function locateInConversation(
+      api,
+      id,
+      seq,
+      query,
+      onFailure,
+      signal,
+    ) {
+      const generation = ++locateGeneration;
+      const active = () => !signal?.aborted && generation === locateGeneration;
+      let timeout;
+      try {
+        const deadline = new Promise((resolve) => {
+          timeout = setTimeout(() => resolve(false), 15000);
+        });
+        if (
+          await Promise.race([
+            revealMessage(api, id, seq, query, active),
+            deadline,
+          ])
+        )
+          return;
+      } catch {
+        // A rejected history request and a missing row have the same recovery.
+      } finally {
+        clearTimeout(timeout);
+      }
+      if (active()) {
+        locateGeneration++;
+        onFailure();
+      }
+    }
+    async function revealMessage(api, id, seq, query, active) {
       if (
         typeof seq !== "number" ||
         !Number.isInteger(seq) ||
@@ -425,8 +472,6 @@ window.__ModuleLoader__.load({
         typeof document === "undefined"
       )
         return false;
-      const generation = ++locateGeneration;
-      const active = () => generation === locateGeneration;
       const deadline = Date.now() + 15000;
       clearHighlight();
       let key = "";
@@ -434,9 +479,7 @@ window.__ModuleLoader__.load({
       while (active() && Date.now() < deadline) {
         if (Date.now() - lastLoad > 200) {
           lastLoad = Date.now();
-          try {
-            await api.loadThrough?.(id, seq);
-          } catch {}
+          if ((await api.loadThrough?.(id, seq)) === false) return false;
         }
         try {
           const found = chatNodeKeyForSeq(api.chatSnapshot?.(id), seq);
@@ -463,6 +506,7 @@ window.__ModuleLoader__.load({
       for (let attempt = 0; attempt < 15; attempt++) {
         const root = conversationRoot(id);
         const hidden = root ? hiddenAncestor(element, root) : null;
+        if (!active()) return false;
         if (!hidden) break;
         try {
           hidden.dispatchEvent(new Event("beforematch"));
@@ -477,7 +521,15 @@ window.__ModuleLoader__.load({
         }
         await pause(100);
       }
-      if (!active() || !element.isConnected) return false;
+      const root = conversationRoot(id);
+      if (
+        !active() ||
+        !element.isConnected ||
+        !root ||
+        root.contains?.(element) === false ||
+        hiddenAncestor(element, root)
+      )
+        return false;
       try {
         element.scrollIntoView({ block: "center", behavior: "smooth" });
       } catch {}
@@ -617,7 +669,38 @@ window.__ModuleLoader__.load({
         });
       return data;
     }
+    async function readSearchResponse(response, onBatch) {
+      if (
+        !response.headers
+          ?.get("content-type")
+          ?.startsWith("application/x-ndjson")
+      )
+        return response.json().catch(() => null);
+      const reader = response.body
+        .pipeThrough(new TextDecoderStream())
+        .getReader();
+      let buffer = "";
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) throw new Error("Incomplete search response");
+          const lines = (buffer + value).split("\n");
+          buffer = lines.pop();
+          for (const line of lines) {
+            const frame = JSON.parse(line);
+            if (typeof frame.ok === "boolean") return frame;
+            onBatch(frame.items);
+          }
+        }
+      } finally {
+        await reader.cancel();
+      }
+    }
     const en = {
+      editWorkspace: "Edit workspace folders and name",
+      locateFailed:
+        "Could not locate the message. Load older messages and try again.",
+      partialSearch: "Some history could not be searched",
       alias: "Alias",
       project: "Project",
       select: "Select",
@@ -771,6 +854,9 @@ window.__ModuleLoader__.load({
         "Order changed during the operation. Pin state saved; drag again to reorder.",
     };
     const zh = {
+      editWorkspace: "编辑工作区目录和名称",
+      locateFailed: "未能定位原消息，请加载更早的消息后重试。",
+      partialSearch: "部分历史记录未能检索",
       alias: "别名",
       project: "项目",
       select: "多选",
@@ -2413,8 +2499,20 @@ window.__ModuleLoader__.load({
               },
         );
         const timer = setTimeout(() => {
+          const batch = [];
+          const showBatch = (items) => {
+            if (cancelled || hits?.status === "building") return;
+            batch.push(...items);
+            setHits({ scopeKey, status: "streaming", items: [...batch] });
+          };
           api
-            .searchContent(searchText, controller.signal, qualifiedSearchIds())
+            .searchContent(
+              searchText,
+              controller.signal,
+              qualifiedSearchIds(),
+              showBatch,
+              hits?.status === "building",
+            )
             .then((result) => {
               if (cancelled) return;
               const indexing =
@@ -2424,6 +2522,7 @@ window.__ModuleLoader__.load({
                 status: indexing ? "building" : "ready",
                 items: result.items || [],
                 hasMore: Boolean(result.truncated),
+                incomplete: result.incomplete,
                 error: result.error || "",
                 indexed: result.indexed || 0,
                 total: result.total || 0,
@@ -2521,7 +2620,9 @@ window.__ModuleLoader__.load({
             searchArchive || searchFilters.archived || !archives.has(id),
           include = (id) => valid(id) && !byId[id].blank && inScope(id);
         const content =
-          hits?.status === "ready" || hits?.status === "building"
+          hits?.status === "ready" ||
+          hits?.status === "building" ||
+          hits?.status === "streaming"
             ? hits.items
             : [];
         const entries = new Map(),
@@ -2791,7 +2892,9 @@ window.__ModuleLoader__.load({
           // generation so a later open cancels a stale jump.
           setTimeout(() => {
             if (generation !== locateGeneration) return;
-            locateInConversation(api, id, seq, query).catch(() => {});
+            void locateInConversation(api, id, seq, query, () => {
+              if (mounted.current) setNotice(t("locateFailed"));
+            });
           }, 0);
         };
         if (!archives.has(id)) {
@@ -3371,7 +3474,10 @@ window.__ModuleLoader__.load({
                           e?.shiftKey)
                       )
                         return selectRow(e, id);
-                      if (!archived) api.open(id);
+                      if (!archived) {
+                        locateGeneration++;
+                        api.open(id);
+                      }
                     },
                   },
                   displayTitle(id),
@@ -3821,7 +3927,7 @@ window.__ModuleLoader__.load({
                       e.target.value === "work" ? 3 : Number(e.target.value),
                   }),
               },
-              ...[1, "work", 7, 14, 30].map((n) =>
+              ...[1, 3, "work", 7, 14, 30].map((n) =>
                 h(
                   "option",
                   { key: n, value: n },
@@ -4533,17 +4639,20 @@ window.__ModuleLoader__.load({
                   "+",
                 ),
               g.workspaceId !== "ungrouped" &&
+                api.canEditWorkspace?.(g.workspaceId) !== false &&
                 h(
                   "button",
                   {
-                    title: t("rename"),
+                    title: t(api.editWorkspace ? "editWorkspace" : "rename"),
                     onClick: () =>
-                      setEditor({
-                        label: t("rename"),
-                        value: g.title,
-                        submit: (title) =>
-                          api.renameWorkspace(g.workspaceId, title),
-                      }),
+                      api.editWorkspace
+                        ? api.editWorkspace(g.workspaceId)
+                        : setEditor({
+                            label: t("rename"),
+                            value: g.title,
+                            submit: (title) =>
+                              api.renameWorkspace(g.workspaceId, title),
+                          }),
                   },
                   "✎",
                 ),
@@ -4600,7 +4709,12 @@ window.__ModuleLoader__.load({
                 };
               const pending =
                 searchText !== "" && (!hits || hits.status === "loading");
-              const failed = hits?.status === "error" ? hits.error : "";
+              const failed =
+                hits?.status === "error"
+                  ? hits.error
+                  : hits?.incomplete
+                    ? t("partialSearch")
+                    : "";
               const ready = hits?.status === "ready";
               const building = hits?.status === "building";
               const indexedText =
@@ -5497,11 +5611,7 @@ window.__ModuleLoader__.load({
           root
         );
       }
-      return (
-        document.querySelector?.('[data-slot="conversation.chat.flow"]') ||
-        document.querySelector?.("[data-chat-flow]") ||
-        null
-      );
+      return null;
     }
 
     function localTranscriptLength(sessionId) {
@@ -5594,6 +5704,7 @@ window.__ModuleLoader__.load({
         ranges = React.useRef([]),
         indexRef = React.useRef(0),
         pendingHistory = React.useRef(null),
+        pendingJump = React.useRef(null),
         openRef = React.useRef(false);
       const [open, setOpen] = React.useState(false),
         [query, setQuery] = React.useState(""),
@@ -5614,8 +5725,29 @@ window.__ModuleLoader__.load({
         const at = stepMatch(index, total, 0);
         indexRef.current = at;
         setMatch({ total, index: at });
-        paintLocalFindHighlights(ranges.current, at);
-        if (scroll) scrollLocalRangeIntoView(sessionId, ranges.current[at]);
+        pendingJump.current?.abort();
+        clearHighlight();
+        const hit = ranges.current[at];
+        if (Number.isInteger(hit.seq)) {
+          clearLocalFindHighlights();
+          const controller = new AbortController();
+          pendingJump.current = controller;
+          setNote("");
+          void locateInConversation(
+            api,
+            sessionId,
+            hit.seq,
+            query,
+            () => setNote(t("locateFailed")),
+            controller.signal,
+          );
+          return;
+        }
+        paintLocalFindHighlights(
+          ranges.current.filter((item) => !Number.isInteger(item.seq)),
+          at,
+        );
+        if (scroll) scrollLocalRangeIntoView(sessionId, hit);
       }
 
       React.useEffect(() => {
@@ -5658,18 +5790,65 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (!open) return;
         const term = query.trim();
+        const controller = new AbortController();
+        ranges.current = [];
+        setMatch({ total: 0, index: 0 });
         if (!term) {
-          ranges.current = [];
-          indexRef.current = 0;
-          setMatch({ total: 0, index: 0 });
           clearLocalFindHighlights();
           return;
         }
-        const timer = setTimeout(() => {
+        const timer = setTimeout(async () => {
           ranges.current = collectLocalMatches(sessionId, term, 300);
           paint(0);
+          if (!api.within) return;
+          try {
+            const result = await api.within(sessionId, term, controller.signal);
+            if (controller.signal.aborted || !Array.isArray(result.items))
+              return;
+            // Keep per-occurrence navigation on rendered text. Append only
+            // messages that do not already have a local range.
+            const visible = new Set(
+              ranges.current
+                .map((range) =>
+                  range.startContainer?.parentElement
+                    ?.closest?.("[data-chat-node-key]")
+                    ?.getAttribute?.("data-chat-node-key"),
+                )
+                .filter(Boolean),
+            );
+            const snapshot = visible.size ? api.chatSnapshot(sessionId) : null;
+            const older = result.items.filter(
+              ({ seq }) =>
+                Number.isSafeInteger(seq) &&
+                seq >= 0 &&
+                !visible.has(chatNodeKeyForSeq(snapshot, seq)),
+            );
+            const first = !ranges.current.length;
+            ranges.current.push(...older);
+            if (first && older.length) paint(0);
+            else
+              setMatch({
+                total: ranges.current.length,
+                index: indexRef.current,
+              });
+            if (!result.complete || result.truncated)
+              setNote(t("partialSearch"));
+          } catch (error) {
+            if (
+              !controller.signal.aborted &&
+              error.status !== 501 &&
+              error.status !== 404
+            )
+              setNote(t("partialSearch"));
+          }
         }, 140);
-        return () => clearTimeout(timer);
+        return () => {
+          clearTimeout(timer);
+          controller.abort();
+          pendingJump.current?.abort();
+          if (pendingJump.current) clearHighlight();
+          pendingJump.current = null;
+        };
       }, [open, query, tick, sessionId]);
 
       React.useEffect(() => {
@@ -5746,7 +5925,10 @@ window.__ModuleLoader__.load({
               value: query,
               placeholder: t("findPlaceholder"),
               "aria-label": t("findPlaceholder"),
-              onChange: (e) => setQuery(e.currentTarget.value),
+              onChange: (e) => {
+                if (!pendingHistory.current) setNote("");
+                setQuery(e.currentTarget.value);
+              },
               onKeyDown: (e) => {
                 if (e.key === "Enter") {
                   e.preventDefault();
@@ -5859,6 +6041,14 @@ window.__ModuleLoader__.load({
               locale: "local.globalPins",
               inject: () => ({
                 api: {
+                  ...navigationApi(ctx),
+                  within: (id, query, signal) =>
+                    localData(
+                      "within",
+                      `&id=${encodeURIComponent(id)}&q=${encodeURIComponent(query)}`,
+                      undefined,
+                      signal,
+                    ),
                   loadOlder: async (sessionId) => {
                     const session = ctx.sessions.binding(sessionId)?.session;
                     if (typeof session?.loadOlder !== "function") return false;
@@ -5897,32 +6087,8 @@ window.__ModuleLoader__.load({
                       signal,
                     ),
                   open: (id) => ctx.uiWorkspace.openSession(id),
-                  // Resolve the chat view snapshot for the currently bound
-                  // session; the Locate flow maps a searched event seq to the
-                  // rendered [data-chat-node-key] row with it.
-                  chatSnapshot: (id) => {
-                    try {
-                      const binding = ctx.sessions.binding(id);
-                      if (!binding) return null;
-                      return ctx.uiConversation
-                        .binding(binding)
-                        .target("chat")
-                        .getSnapshot();
-                    } catch {
-                      return null;
-                    }
-                  },
-                  // Page older history in through the Host session API until
-                  // the matched message is materialized in the window.
-                  loadThrough: async (id, seq) => {
-                    try {
-                      const binding = ctx.sessions.binding(id);
-                      const session = binding?.session;
-                      if (session && typeof session.loadThrough === "function")
-                        await session.loadThrough(seq);
-                    } catch {}
-                  },
-                  searchContent: async (query, signal, ids) => {
+                  ...navigationApi(ctx),
+                  searchContent: async (query, signal, ids, onBatch, retry) => {
                     // `ids === null` keeps the original GET search. An array
                     // (including an empty one) asks the Host to restrict the
                     // index before its result cap, so the client's scope and
@@ -5931,27 +6097,34 @@ window.__ModuleLoader__.load({
                     const url = restricted
                       ? `${SEARCH_ENDPOINT}?op=search`
                       : `${SEARCH_ENDPOINT}?q=${encodeURIComponent(query)}&limit=50`;
-                    const response = await fetch(url, {
-                      signal,
-                      method: restricted ? "POST" : "GET",
-                      headers: restricted
-                        ? {
-                            accept: "application/json",
-                            "content-type": "application/json",
-                            "X-Global-Pins": "1",
-                          }
-                        : { accept: "application/json" },
-                      ...(restricted
-                        ? {
-                            body: JSON.stringify({
-                              q: query,
-                              limit: 50,
-                              ids,
-                            }),
-                          }
-                        : {}),
-                    });
-                    const payload = await response.json().catch(() => null);
+                    const accept =
+                      onBatch && typeof TextDecoderStream === "function"
+                        ? "application/x-ndjson"
+                        : "application/json";
+                    const response = await fetch(
+                      retry ? `${url}&retry=1` : url,
+                      {
+                        signal,
+                        method: restricted ? "POST" : "GET",
+                        headers: restricted
+                          ? {
+                              accept,
+                              "content-type": "application/json",
+                              "X-Global-Pins": "1",
+                            }
+                          : { accept },
+                        ...(restricted
+                          ? {
+                              body: JSON.stringify({
+                                q: query,
+                                limit: 50,
+                                ids,
+                              }),
+                            }
+                          : {}),
+                      },
+                    );
+                    const payload = await readSearchResponse(response, onBatch);
                     if (!response.ok || !payload || payload.ok !== true)
                       throw new Error(
                         payload?.error ||
@@ -6033,6 +6206,14 @@ window.__ModuleLoader__.load({
                     const g = await ctx.workspaces.create({ path });
                     await ctx.uiWorkspace.openWorkspace(g.workspaceId);
                   },
+                  canEditWorkspace: (id) =>
+                    ctx.remoteAccess
+                      .source("workspace", id, "workspace/rename")
+                      .getSnapshot(),
+                  editWorkspace:
+                    typeof ctx.uiWorkspace.editProject === "function"
+                      ? (id) => ctx.uiWorkspace.editProject(id)
+                      : null,
                   renameWorkspace: (id, title) =>
                     ctx.workspaces.rename(id, title),
                 },

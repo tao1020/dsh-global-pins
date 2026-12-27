@@ -99,7 +99,7 @@ function persistenceWith(sessions) {
 
 let caseId = 0;
 
-function setup(failure, persistence = { list: async () => [] }) {
+function setup(failure, persistence = { list: async () => [] }, native) {
   caseId += 1;
   const caseHome = join(homeDir, `case-${caseId}`);
   process.env.DSH_HOME = caseHome;
@@ -116,6 +116,7 @@ function setup(failure, persistence = { list: async () => [] }) {
     return result;
   };
   apply({
+    get: (key) => (key === "sessionSearch" ? native : undefined),
     effect(callback) {
       const dispose = callback();
       if (typeof dispose === "function") disposers.push(dispose);
@@ -217,6 +218,300 @@ test("registers one exclusive tool and existing services only", () => {
   assert.equal(tool.name, "global_pins_manage");
   assert.equal(tool.isConcurrencySafe, undefined);
   assert.equal(tool.parameters.additionalProperties, false);
+});
+
+function service(overrides) {
+  return {
+    capabilities: () => ({
+      enabled: true,
+      indexedFields: ["prompt", "response", "title", "thinking"],
+      maxLimit: 10,
+    }),
+    ...overrides,
+  };
+}
+
+test("native search filters before limiting, preserves seq zero, never jumps to a title and stops settled polling", async (t) => {
+  let calls = 0;
+  const f = setup(
+    null,
+    {},
+    service({
+      async *stream(request, options) {
+        calls++;
+        assert.deepEqual(request.includeSessionIds, ["a", "b"]);
+        assert.deepEqual(request.fields, ["title", "prompt", "response"]);
+        assert.deepEqual(request.origins, [null, "rewind"]);
+        assert.equal(request.limit, 10);
+        assert.ok(options.preferContentExcerpt);
+        yield {
+          type: "matches",
+          items: [
+            {
+              sessionId: "a",
+              match: { field: "prompt", seq: 0, snippet: "中文" },
+            },
+            { sessionId: "b", match: { field: "title", seq: 4 } },
+            { sessionId: "c", match: { field: "response", seq: 9 } },
+          ],
+        };
+        yield {
+          type: "done",
+          hasMore: true,
+          complete: false,
+          progress: { state: "settled" },
+        };
+      },
+    }),
+  );
+  t.after(f.cleanup);
+  const empty = payload(await f.postSearch({ q: "中文", ids: [] }));
+  assert.deepEqual(empty.items, []);
+  assert.equal(calls, 0);
+  const result = payload(await f.postSearch({ q: "中文", ids: ["a", "b"] }));
+  assert.equal(result.state, "ready");
+  assert.equal(result.incomplete, true);
+  assert.equal(result.truncated, true);
+  assert.deepEqual(
+    result.items.map((x) => [x.sessionId, x.match, x.seq]),
+    [
+      ["a", "body", 0],
+      ["b", "title", null],
+    ],
+  );
+});
+
+test("within exposes only unique prompt and response positions and validates input", async (t) => {
+  const f = setup(
+    null,
+    { stat: async (id) => ({ header: { id } }) },
+    service({
+      async searchSession(request, { signal }) {
+        assert.equal(signal.aborted, false);
+        assert.deepEqual(request, {
+          sessionId: "a",
+          query: "中文",
+          fields: ["prompt", "response"],
+          limit: 10,
+        });
+        return {
+          complete: true,
+          hasMore: false,
+          items: [
+            { field: "response", seq: 12 },
+            { field: "prompt", seq: 0 },
+            { field: "response", seq: 12 },
+            { field: "thinking", seq: 5 },
+            { field: "prompt", seq: null },
+            { field: "title", seq: 1 },
+          ],
+        };
+      },
+    }),
+  );
+  t.after(f.cleanup);
+  const url = `${SEARCH_ENDPOINT}?op=within&id=a`;
+  assert.equal((await f.call({ url })).status, 400);
+  assert.deepEqual(payload(await f.call({ url: url + "&q=中文" })).items, [
+    { seq: 0 },
+    { seq: 12 },
+  ]);
+});
+
+test("single-session routes reject invalid, missing and subagent targets before reading", async (t) => {
+  let calls = 0;
+  const unexpected = () => {
+    calls++;
+  };
+  const f = setup(
+    null,
+    {
+      stat: async (id) =>
+        id === "missing" ? undefined : { header: { id, origin: "subagent" } },
+      open: unexpected,
+    },
+    service({ searchSession: unexpected }),
+  );
+  t.after(f.cleanup);
+  for (const op of ["within", "preview", "context"]) {
+    for (const [id, status] of [
+      ["..%2Fa", 400],
+      ["child", 404],
+      ["missing", 404],
+    ]) {
+      const url = `${SEARCH_ENDPOINT}?op=${op}&id=${id}&q=test`;
+      assert.equal((await f.call({ url })).status, status);
+    }
+  }
+  assert.equal(calls, 0);
+});
+
+test("native preview and context read only the requested non-agent conversation", async (t) => {
+  const saved = sessionSnapshots(
+    [messageEvent(0, "user", "中文"), messageEvent(1, "assistant", "reply")],
+    "a",
+  );
+  let opens = 0;
+  const persistence = persistenceWith([saved]);
+  const f = setup(
+    null,
+    {
+      stat: async (id) =>
+        id === "a" ? saved : { header: { id, origin: "subagent" } },
+      open: (id) => {
+        opens++;
+        return persistence.open(id);
+      },
+    },
+    service(),
+  );
+  t.after(f.cleanup);
+  assert.equal(
+    payload(await f.call({ url: `${SEARCH_ENDPOINT}?op=preview&id=a` }))
+      .assistant,
+    "reply",
+  );
+  assert.equal(
+    payload(await f.call({ url: `${SEARCH_ENDPOINT}?op=context&id=a&q=中文` }))
+      .seq,
+    0,
+  );
+  assert.equal(
+    (await f.call({ url: `${SEARCH_ENDPOINT}?op=preview&id=child` })).status,
+    404,
+  );
+  assert.equal(opens, 2);
+});
+
+test("preview cancellation reaches stat, open and read and closes the handle", async (t) => {
+  const response = fakeResponse();
+  let disconnect,
+    signal,
+    closed = false;
+  response.once = (_, fn) => {
+    disconnect = fn;
+  };
+  const f = setup(
+    null,
+    {
+      stat: async (id, options) => {
+        signal = options.signal;
+        return { header: { id } };
+      },
+      open: async (id, mode, options) => {
+        assert.equal(options.signal, signal);
+        return {
+          read: async (from, length, options) => {
+            assert.equal(options.signal, signal);
+            response.destroyed = true;
+            disconnect();
+            signal.throwIfAborted();
+          },
+          close: async () => {
+            closed = true;
+          },
+        };
+      },
+    },
+    service(),
+  );
+  t.after(f.cleanup);
+  await f.routes
+    .get(SEARCH_ENDPOINT)
+    .handler(
+      fakeRequest({ url: `${SEARCH_ENDPOINT}?op=preview&id=a` }),
+      response,
+    );
+  assert.ok(signal.aborted && closed);
+  assert.equal(response.writableEnded, false);
+});
+
+test("native first page is streamed; aborting the HTTP response cancels the provider", async (t) => {
+  const response = fakeResponse();
+  const chunks = [];
+  let closed, cancelled;
+  response.once = (event, fn) => {
+    if (event === "close") closed = fn;
+  };
+  response.write = (chunk) => {
+    response.headersSent = true;
+    chunks.push(JSON.parse(chunk));
+  };
+  const f = setup(
+    null,
+    {},
+    service({
+      async *stream(request, { signal }) {
+        yield {
+          type: "matches",
+          items: [{ sessionId: "a", match: { field: "response", seq: 2 } }],
+        };
+        closed();
+        cancelled = signal.aborted;
+        signal.throwIfAborted();
+      },
+    }),
+  );
+  t.after(f.cleanup);
+  await f.routes
+    .get(SEARCH_ENDPOINT)
+    .handler(
+      fakeRequest({ headers: { accept: "application/x-ndjson" } }),
+      response,
+    );
+  assert.equal(chunks[0].items[0].seq, 2);
+  assert.equal(cancelled, true);
+  assert.equal(payload(response.state).ok, false);
+});
+
+test("compatibility pass is lazy and shared; supplements native matches with initials and cross-message terms", async (t) => {
+  const data = persistenceWith([
+    sessionSnapshots(
+      [messageEvent(0, "user", "数据库"), messageEvent(1, "assistant", "系统")],
+      "a",
+    ),
+  ]);
+  let passes = 0;
+  const f = setup(
+    null,
+    {
+      ...data,
+      list: async () => {
+        passes++;
+        return data.list();
+      },
+    },
+    service({
+      async *stream(request) {
+        if (request.query === "sjk")
+          yield {
+            type: "matches",
+            items: [{ sessionId: "b", match: { field: "response", seq: 2 } }],
+          };
+        yield { type: "done", hasMore: false, complete: true };
+      },
+    }),
+  );
+  t.after(f.cleanup);
+  const run = async (q) =>
+    payload(
+      await f.call({ url: `${SEARCH_ENDPOINT}?q=${encodeURIComponent(q)}` }),
+    );
+  assert.equal((await run("中文")).state, "ready");
+  assert.equal(passes, 0);
+  let result = await run("sjk");
+  assert.equal(result.state, "building");
+  assert.equal(result.items[0].sessionId, "b");
+  for (let i = 0; i < 100 && result.state === "building"; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    result = await run("sjk");
+  }
+  assert.deepEqual(
+    result.items.map((item) => item.sessionId),
+    ["b", "a"],
+  );
+  assert.equal((await run("数据库 系统")).items[0].sessionId, "a");
+  assert.equal(passes, 1);
 });
 
 test("plugin effect returns registration cleanup", () => {

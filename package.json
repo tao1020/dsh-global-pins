@@ -23,6 +23,7 @@
     "index.js",
     "client.js",
     "search.js",
+    "native-search.js",
     "settings.js",
     "pinyin.js",
     "cordis.patch.yml",

@@ -152,6 +152,7 @@ function setup({
   allowPicker = true,
   workspaceCreated = () => {},
   workspaceOpened = () => {},
+  editProject,
   rename = async () => ({ ok: true }),
   search = async () => ({ state: "ready", items: [], truncated: false }),
   archive = null,
@@ -320,6 +321,7 @@ function setup({
     openCalls = [];
   const services = {
     uiWorkspace: {
+      editProject,
       pickDirectory: hostPicker,
       openWorkspace: workspaceOpened,
       openSession: (id) => openCalls.push(id),
@@ -1138,6 +1140,24 @@ test("stale sources, foreign groups and folded groups reject insertion", () => {
   } finally {
     f.dispose();
   }
+});
+
+test("workspace edit delegates folders to the host and respects workspace permissions", () => {
+  const edits = [];
+  for (const allowed of [true, false]) {
+    const f = setup({
+      editProject: (id) => edits.push(id),
+      allowSession: (id, action) => action !== "workspace/rename" || allowed,
+    });
+    try {
+      const edit = f.nodes().find((n) => n.props.title === "editWorkspace");
+      assert.equal(Boolean(edit), allowed);
+      edit?.props.onClick();
+    } finally {
+      f.dispose();
+    }
+  }
+  assert.deepEqual(edits, ["w"]);
 });
 
 test("registered rename API declares its scoped remote dependency", async () => {
@@ -3664,6 +3684,7 @@ function advancedSearchHarness({
       setItem: (key, value) => storage.set(key, value),
     },
     fetch: fetchImpl,
+    TextDecoderStream,
     navigator: {
       clipboard: {
         writeText: async (value) => {
@@ -3796,6 +3817,58 @@ function advancedSearchHarness({
     },
   };
 }
+
+test("the palette displays a partial UTF-8 batch before the final search frame", async () => {
+  let sink;
+  const f = advancedSearchHarness({
+    ids: ["a", "b"],
+    fetchImpl: async (url, options) => {
+      if (url.includes("op=settings"))
+        return Response.json({ ok: true, settings: null });
+      assert.equal(options.headers.accept, "application/x-ndjson");
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            sink = controller;
+          },
+        }),
+        { headers: { "content-type": "application/x-ndjson" } },
+      );
+    },
+  });
+  const first = { sessionId: "a", match: "body", snippet: "中文", seq: 0 };
+  const rows = () =>
+    f.nodes().filter((n) => n.props.className === "gp-find-row");
+  try {
+    f.open();
+    f.input().props.onChange({ target: { value: "中文" } });
+    f.render();
+    await wait(SEARCH_WAIT);
+    const frame = Buffer.from(JSON.stringify({ items: [first] }) + "\n");
+    const split = frame.indexOf("中") + 1;
+    sink.enqueue(frame.subarray(0, split));
+    sink.enqueue(frame.subarray(split));
+    await new Promise(setImmediate);
+    f.render();
+    assert.equal(rows().length, 1);
+    assert.match(text(rows()[0]), /中文/);
+    sink.enqueue(
+      Buffer.from(
+        JSON.stringify({
+          ok: true,
+          state: "ready",
+          items: [first, { ...first, sessionId: "b" }],
+        }) + "\n",
+      ),
+    );
+    sink.close();
+    await new Promise(setImmediate);
+    f.render();
+    assert.equal(rows().length, 2);
+  } finally {
+    f.dispose();
+  }
+});
 
 test("a narrowed search posts the qualified ids and an empty list never falls back to all", async () => {
   const calls = [];
