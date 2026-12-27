@@ -2155,8 +2155,12 @@ window.__ModuleLoader__.load({
         pinned: false,
         archived: false,
       });
-      const [findContext, setFindContext] = React.useState(null);
+      const [lastContext, setFindContext] = React.useState(null);
       const findContextRequest = React.useRef(null);
+      // Key and send the same membership snapshot, ignoring list reordering.
+      const searchIds = searchText
+        ? (qualifiedSearchIds()?.sort() ?? null)
+        : null;
       const scopeKey = JSON.stringify([
         searchText,
         searchArchive,
@@ -2165,9 +2169,12 @@ window.__ModuleLoader__.load({
         searchFilters.date,
         searchFilters.pinned,
         searchFilters.archived,
+        searchIds,
       ]);
       // Effects run after rendering. Hide stale rows, progress and retry controls immediately.
       const hits = lastHits?.scopeKey === scopeKey ? lastHits : null;
+      const findContext =
+        lastContext?.scopeKey === scopeKey ? lastContext : null;
       React.useEffect(() => {
         if (
           typeof prefs.searchArchived === "boolean" &&
@@ -2327,6 +2334,7 @@ window.__ModuleLoader__.load({
         const controller = new AbortController();
         findContextRequest.current = controller;
         setFindContext({
+          scopeKey,
           id,
           query,
           offset,
@@ -2359,17 +2367,20 @@ window.__ModuleLoader__.load({
               : messages.findIndex((message) => message.match);
             const index =
               rawIndex >= 0 && rawIndex < messages.length ? rawIndex : -1;
+            // index counts surrounding messages; offset counts matches.
             const total = Math.max(
               Number(payload?.total) || 0,
-              messages.filter((message) => message.match).length,
-              index + 1,
+              index >= 0 ? offset + 1 : 0,
             );
             setFindContext({
+              scopeKey,
               id,
               query,
               offset,
               title: label || displayTitle(id),
               total,
+              truncated: Boolean(payload?.truncated),
+              incomplete: Boolean(payload?.incomplete),
               status: "ready",
               messages,
               index,
@@ -2387,6 +2398,7 @@ window.__ModuleLoader__.load({
                   ? "unsupported"
                   : "error";
             setFindContext({
+              scopeKey,
               id,
               query,
               offset,
@@ -2475,85 +2487,70 @@ window.__ModuleLoader__.load({
         });
       }
       React.useEffect(() => {
-        if (findContext && findContext.query !== searchText) closeFindContext();
-      }, [searchText, findContext]);
+        if (lastContext && !findContext) closeFindContext();
+      }, [lastContext, findContext]);
+      React.useEffect(() => () => findContextRequest.current?.abort(), []);
       React.useEffect(() => {
         if (searchText === "") {
           setHits(null);
           return;
         }
         const controller = new AbortController();
-        let cancelled = false;
-        // Keep a partial page while polling, never across scopes.
-        setHits((previous) =>
-          previous?.scopeKey === scopeKey && previous.status === "building"
-            ? previous
-            : {
-                scopeKey,
-                status: "loading",
-                items: [],
-                hasMore: false,
-                error: "",
-                indexed: 0,
-                total: 0,
-              },
-        );
-        const timer = setTimeout(() => {
+        // Only a poll scheduled by this request can continue its scan. A
+        // manual retry starts afresh while keeping the same scope's results.
+        let retained = hits?.items ?? [];
+        setHits({ scopeKey, status: "loading", items: retained });
+        let timer = setTimeout(() => run(false), SEARCH_DEBOUNCE_MS);
+        async function run(continuation) {
           const batch = [];
           const showBatch = (items) => {
-            if (cancelled || hits?.status === "building") return;
+            if (controller.signal.aborted || retained.length) return;
             batch.push(...items);
             setHits({ scopeKey, status: "streaming", items: [...batch] });
           };
-          api
-            .searchContent(
+          try {
+            const result = await api.searchContent(
               searchText,
               controller.signal,
-              qualifiedSearchIds(),
+              searchIds,
               showBatch,
-              hits?.status === "building",
-            )
-            .then((result) => {
-              if (cancelled) return;
-              const indexing =
-                result.state === "building" || result.state === "idle";
-              setHits({
-                scopeKey,
-                status: indexing ? "building" : "ready",
-                items: result.items || [],
-                hasMore: Boolean(result.truncated),
-                incomplete: result.incomplete,
-                error: result.error || "",
-                indexed: result.indexed || 0,
-                total: result.total || 0,
-              });
-            })
-            .catch((reason) => {
-              if (cancelled || controller.signal.aborted) return;
-              setHits({
-                scopeKey,
-                status: "error",
-                items: [],
-                hasMore: false,
-                error: String(reason?.message || reason),
-                indexed: 0,
-                total: 0,
-              });
+              continuation,
+            );
+            if (controller.signal.aborted) return;
+            const indexing =
+              result.state === "building" || result.state === "idle";
+            if (result.items?.length || !(indexing || result.incomplete))
+              retained = result.items ?? [];
+            else if (!retained.length) retained = batch;
+            setHits({
+              scopeKey,
+              status: indexing ? "building" : "ready",
+              items: retained,
+              hasMore: Boolean(result.truncated),
+              incomplete: result.incomplete,
+              error: result.error || "",
+              indexed: result.indexed || 0,
+              total: result.total || 0,
             });
-        }, SEARCH_DEBOUNCE_MS);
+            if (indexing) timer = setTimeout(() => run(true), 1200);
+          } catch (reason) {
+            if (controller.signal.aborted) return;
+            setHits({
+              scopeKey,
+              status: "error",
+              items: retained.length ? retained : batch,
+              hasMore: false,
+              error: String(reason?.message || reason),
+              indexed: 0,
+              total: 0,
+            });
+          }
+        }
         return () => {
-          cancelled = true;
           clearTimeout(timer);
           controller.abort();
         };
       }, [scopeKey, api, searchTick]);
-      // The first pass over stored conversations takes seconds; poll so results
-      // fill in without making the user retype.
-      React.useEffect(() => {
-        if (searchText === "" || !hits || hits.status !== "building") return;
-        const timer = setTimeout(() => setSearchTick((tick) => tick + 1), 1200);
-        return () => clearTimeout(timer);
-      }, [hits, searchText]);
       React.useEffect(() => {
         if (find === null) return;
         const node = findDialog.current;
@@ -2619,12 +2616,7 @@ window.__ModuleLoader__.load({
           inScope = (id) =>
             searchArchive || searchFilters.archived || !archives.has(id),
           include = (id) => valid(id) && !byId[id].blank && inScope(id);
-        const content =
-          hits?.status === "ready" ||
-          hits?.status === "building" ||
-          hits?.status === "streaming"
-            ? hits.items
-            : [];
+        const content = hits?.items ?? [];
         const entries = new Map(),
           ensure = (id) => {
             if (!entries.has(id))
@@ -5012,6 +5004,12 @@ window.__ModuleLoader__.load({
                         "×",
                       ),
                     ),
+                    findContext.incomplete &&
+                      h(
+                        "div",
+                        { className: "gp-find-context-status", role: "status" },
+                        t("partialSearch"),
+                      ),
                     findContext.status === "loading"
                       ? h(
                           "div",
@@ -5106,7 +5104,11 @@ window.__ModuleLoader__.load({
                             { className: "gp-find-context-pos" },
                             st("contextPosition")
                               .replace("{i}", String(findContext.offset + 1))
-                              .replace("{n}", String(findContext.total)),
+                              .replace(
+                                "{n}",
+                                String(findContext.total) +
+                                  (findContext.truncated ? "+" : ""),
+                              ),
                           )
                         : null,
                       h(

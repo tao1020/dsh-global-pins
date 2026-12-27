@@ -2,6 +2,8 @@
 // membership or permission data is written by this plugin.
 import {
   SessionSearchIndex,
+  SEARCH_ORIGINS,
+  readableLog,
   searchCacheDir,
   needsSupplement,
 } from "./search.js";
@@ -9,6 +11,7 @@ import {
   provider,
   searchNative,
   mergeResults,
+  snippetContext,
   within,
 } from "./native-search.js";
 import {
@@ -342,6 +345,109 @@ function validate(args) {
   return args;
 }
 
+// A native service can mount late, disappear or be replaced. Once seen, never
+// resurrect the legacy disk cache during this plugin's lifetime.
+function searchIndexes(ctx) {
+  let nativeHost = false;
+  let generation = new AbortController();
+  let timer, idle, cache;
+  function discard() {
+    clearTimeout(idle);
+    cache?.controller.abort();
+    cache = undefined;
+  }
+  function mounted() {
+    if (nativeHost) return;
+    nativeHost = true;
+    clearTimeout(timer);
+    discard();
+  }
+  function current() {
+    const value = provider(ctx);
+    if (value !== undefined) mounted();
+    if (nativeHost && !value) {
+      discard();
+      throw new HttpError(503, "session search unavailable");
+    }
+    return value;
+  }
+  function local() {
+    return (cache ??= {
+      index: new SessionSearchIndex(
+        ctx.sessionPersistence,
+        nativeHost ? { native: true } : { dir: searchCacheDir() },
+      ),
+      controller: new AbortController(),
+      refreshing: false,
+      refreshedAt: 0,
+    });
+  }
+  function refresh(ids) {
+    const pass = local();
+    if (nativeHost) {
+      clearTimeout(idle);
+      idle = setTimeout(discard, SUPPLEMENT_IDLE_MS);
+      idle.unref?.();
+    }
+    const stale =
+      !pass.refreshedAt || Date.now() - pass.refreshedAt >= REFRESH_INTERVAL_MS;
+    const expanded =
+      pass.scope && (!ids || ids.some((id) => !pass.scope.has(id)));
+    if (!pass.refreshing && (stale || expanded)) {
+      // Keep one shared pass. During its freshness window, widen only to
+      // previously requested ids so two palettes cannot evict each other.
+      pass.scope = ids
+        ? new Set(stale ? ids : [...pass.scope, ...ids])
+        : undefined;
+      pass.refreshing = true;
+      void pass.index
+        .refresh(pass.controller.signal, pass.scope)
+        .finally(() => {
+          pass.refreshing = false;
+          if (stale) pass.refreshedAt = Date.now();
+        });
+    }
+    return pass;
+  }
+  ctx.effect(() => {
+    const warmLegacy = () => {
+      if (provider(ctx) !== undefined) mounted();
+      else if (!nativeHost) {
+        refresh();
+        timer = setTimeout(warmLegacy, REFRESH_INTERVAL_MS);
+        timer.unref?.();
+      }
+    };
+    if (provider(ctx) !== undefined) mounted();
+    else {
+      timer = setTimeout(warmLegacy, FIRST_PASS_DELAY_MS);
+      timer.unref?.();
+    }
+    return () => {
+      clearTimeout(timer);
+      discard();
+    };
+  });
+  ctx.inject?.(["sessionSearch"], (scope) => {
+    mounted();
+    // A replaced service may still finish a stream. Invalidate its requests
+    // before the replacement can publish results or start a supplement.
+    scope.effect(() => () => {
+      generation.abort(new HttpError(503, "session search unavailable"));
+      generation = new AbortController();
+      discard();
+    });
+  });
+  return {
+    current,
+    local,
+    refresh,
+    get signal() {
+      return generation.signal;
+    },
+  };
+}
+
 export function apply(ctx) {
   ctx.effect(() =>
     ctx.tools.register({
@@ -439,48 +545,9 @@ export function apply(ctx) {
     }),
   );
 
-  // Older hosts keep their existing warm index. Native hosts only refresh
-  // the compatibility index on demand; one shared pass survives query changes.
-  const createIndex = () =>
-    new SessionSearchIndex(ctx.sessionPersistence, {
-      dir: searchCacheDir(),
-    });
-  let index = createIndex();
-  let lastSupplement = 0;
+  const indexes = searchIndexes(ctx);
   const lifetime = new AbortController();
-  let refreshing = false;
-  let refreshedAt = 0;
-  function refresh() {
-    if (refreshing || lifetime.signal.aborted) return;
-    refreshing = true;
-    void index.refresh(lifetime.signal).finally(() => {
-      refreshing = false;
-      refreshedAt = Date.now();
-    });
-  }
-  ctx.effect(() => {
-    const warmLegacy = () => {
-      if (!provider(ctx)) return refresh();
-      // Discard idle in-memory transcripts, not the validated disk cache.
-      if (
-        !refreshing &&
-        refreshedAt &&
-        Date.now() - Math.max(lastSupplement, refreshedAt) >= SUPPLEMENT_IDLE_MS
-      ) {
-        index = createIndex();
-        refreshedAt = 0;
-      }
-    };
-    const first = setTimeout(warmLegacy, FIRST_PASS_DELAY_MS);
-    const timer = setInterval(warmLegacy, REFRESH_INTERVAL_MS);
-    first.unref?.();
-    timer.unref?.();
-    return () => {
-      lifetime.abort();
-      clearTimeout(first);
-      clearInterval(timer);
-    };
-  });
+  ctx.effect(() => () => lifetime.abort());
 
   const store = createSettingsStore();
 
@@ -497,8 +564,9 @@ export function apply(ctx) {
       );
     const ids = filter?.ids;
     const options = ids ? { filter: { sessionIds: ids } } : {};
-    const native = provider(ctx);
-    let state = index.state;
+    signal.throwIfAborted();
+    const native = indexes.current();
+    let state;
     let found;
     const stream = request.headers.accept === "application/x-ndjson";
     const partial = (items) => {
@@ -511,8 +579,8 @@ export function apply(ctx) {
       response.write(JSON.stringify({ items }) + "\n");
     };
     if (!native) {
-      if (!refreshing && Date.now() - refreshedAt >= REFRESH_INTERVAL_MS)
-        refresh();
+      const { index } = indexes.refresh();
+      state = index.state;
       found = index.search(query, limit, options);
     } else if (!query || ids?.length === 0) {
       state = { phase: "ready" };
@@ -531,6 +599,8 @@ export function apply(ctx) {
         signal,
         partial,
       );
+      signal.throwIfAborted();
+      indexes.current();
       const indexing =
         !result.complete && result.progress?.state === "indexing";
       state = {
@@ -540,24 +610,30 @@ export function apply(ctx) {
       };
       found = result;
       if (
+        result.complete &&
         result.items.length < limit &&
         !result.truncated &&
         needsSupplement(query, result.items.length > 0)
       ) {
-        lastSupplement = Date.now();
-        if (lastSupplement - refreshedAt >= REFRESH_INTERVAL_MS) refresh();
+        const { index, refreshing } = indexes.refresh(ids);
         if (refreshing) {
-          state = { ...index.state, phase: "building" };
+          state = {
+            phase: "building",
+            indexed: index.state.indexed,
+            total: index.state.total,
+          };
+        } else if (index.state.error) {
+          state.incomplete = true;
         } else {
           found = mergeResults(
             result,
             index.search(query, limit, {
               ...options,
-              fuzzy: !result.items.length && !indexing,
+              fuzzy: !result.items.length,
             }),
             limit,
           );
-          if (index.state.error) state.incomplete = true;
+          if (index.state.incomplete) state.incomplete = true;
         }
       }
     }
@@ -631,31 +707,34 @@ export function apply(ctx) {
     });
   };
 
-  const conversationHeader = async (id, signal) => {
+  const conversationSnapshot = async (id, signal) => {
     const snapshot = await ctx.sessionPersistence.stat(id, { signal });
     signal.throwIfAborted();
     const header = snapshot?.header;
-    if (header?.id !== id || header.origin === "subagent")
+    if (header?.id !== id || !SEARCH_ORIGINS.includes(header.origin ?? null))
       throw new HttpError(404, "session not found");
-    return header;
+    return snapshot;
   };
 
-  const conversation = async (id, signal) => {
-    if (!provider(ctx)) return index;
-    const header = await conversationHeader(id, signal);
+  const conversation = async (id, signal, native, preview = false) => {
+    if (!native) return indexes.local().index;
+    const snapshot = await conversationSnapshot(id, signal);
+    if (!readableLog(snapshot)) return null;
     return SessionSearchIndex.forSession(
       ctx.sessionPersistence,
-      header,
+      snapshot,
       signal,
+      preview,
     );
   };
 
   const handlePreview = async (response, url, signal) => {
     const id = readSessionId(url);
-    const preview = requireIndexMethod(
-      await conversation(id, signal),
-      "preview",
-    )(id);
+    const index = await conversation(id, signal, indexes.current(), true);
+    signal.throwIfAborted();
+    const preview = index
+      ? requireIndexMethod(index, "preview")(id)
+      : { user: "", assistant: "" };
     if (!preview) throw new HttpError(404, "session not found");
     sendJson(response, 200, {
       ok: true,
@@ -666,13 +745,19 @@ export function apply(ctx) {
 
   const handleContext = async (response, url, signal) => {
     const id = readSessionId(url);
-    const query = url.searchParams.get("q") ?? "";
+    const query = url.searchParams.get("q")?.trim() ?? "";
+    if (query.length > MAX_QUERY_CHARS || query.includes("\0"))
+      throw new HttpError(400, "invalid search query");
     const offset = readOffset(url);
-    const found = requireIndexMethod(await conversation(id, signal), "context")(
-      id,
-      query,
-      offset,
-    );
+    const native = indexes.current();
+    const index = await conversation(id, signal, native);
+    signal.throwIfAborted();
+    const found = index
+      ? requireIndexMethod(index, "context")(id, query, offset)
+      : query
+        ? await snippetContext(native, id, query, offset, signal)
+        : {};
+    signal.throwIfAborted();
     if (!found) throw new HttpError(404, "session not found");
     sendJson(response, 200, {
       ok: true,
@@ -680,6 +765,8 @@ export function apply(ctx) {
       index: Number.isInteger(found.index) ? found.index : -1,
       total: Number.isInteger(found.total) ? found.total : 0,
       seq: Number.isInteger(found.seq) && found.seq >= 0 ? found.seq : null,
+      ...(found.truncated && { truncated: true }),
+      ...(found.incomplete && { incomplete: true }),
     });
   };
 
@@ -691,7 +778,12 @@ export function apply(ctx) {
         const connection = new AbortController();
         const cancel = () => connection.abort();
         response.once?.("close", cancel);
-        const signal = AbortSignal.any([connection.signal, lifetime.signal]);
+        const signal = AbortSignal.any([
+          connection.signal,
+          lifetime.signal,
+          indexes.signal,
+          AbortSignal.timeout(15_000),
+        ]);
         try {
           const method = request.method ?? "GET";
           if (method !== "GET" && method !== "HEAD" && method !== "POST") {
@@ -756,11 +848,12 @@ export function apply(ctx) {
                 query.includes("\0")
               )
                 throw new HttpError(400, "invalid search query");
-              const native = provider(ctx);
+              const native = indexes.current();
               if (!native)
                 throw new HttpError(501, "within search unavailable");
-              await conversationHeader(id, signal);
+              await conversationSnapshot(id, signal);
               const result = await within(native, id, query, signal);
+              signal.throwIfAborted();
               sendJson(response, 200, { ok: true, ...result });
               return;
             }
@@ -787,6 +880,7 @@ export function apply(ctx) {
             );
             return;
           }
+          if (signal.reason instanceof HttpError) error = signal.reason;
           if (error instanceof HttpError) {
             sendJson(response, error.statusCode, {
               ok: false,
@@ -794,6 +888,25 @@ export function apply(ctx) {
             });
             return;
           }
+          if (error?.code === "SESSION_SEARCH_SESSION_NOT_FOUND")
+            return sendJson(response, 404, {
+              ok: false,
+              error: "session not found",
+            });
+          if (
+            ["SESSION_SEARCH_DISABLED", "SESSION_SEARCH_CLOSED"].includes(
+              error?.code,
+            )
+          )
+            return sendJson(response, 503, {
+              ok: false,
+              error: "session search unavailable",
+            });
+          if (signal.reason?.name === "TimeoutError")
+            return sendJson(response, 504, {
+              ok: false,
+              error: "session search timed out",
+            });
           sendJson(response, 500, { ok: false, error: "internal error" });
         } finally {
           response.off?.("close", cancel);

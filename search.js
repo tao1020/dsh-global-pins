@@ -1,18 +1,12 @@
 /**
  * Conversation index behind the sidebar search.
  *
- * DSH's built-in session search indexes its own FTS5 table with the `unicode61`
- * tokenizer and only covers the sessions it happens to have reconciled. Two
- * practical consequences: CJK text is never split into searchable tokens (so a
- * Chinese phrase finds nothing), and results stop at whatever the deployment
- * index knows about. This module keeps its own copy of every stored
- * conversation as an ordered list of authored user and assistant messages — so
- * the picker can substring-match any language, locate a matching message, quote
- * its neighbours, and preview the latest round. Pinyin initials on top of the
- * CJK text let an ASCII query find "海悦花园" as "hyhy".
+ * DSH now handles exact substring queries, including CJK. Its optional
+ * in-memory supplement covers cross-message terms, pinyin initials ("hyhy"
+ * for "海悦花园") and typo tolerance. It must not reuse old cache records:
+ * legacy extraction also accepted user approvals and unmarked inputs.
  *
- * The copy is persisted, because reading every stored log on each start is the
- * expensive part of the feature. Which fingerprint decides reuse depends on
+ * Only older hosts persist a compatibility index. Reuse depends on
  * what the backend reports: an event count when it provides one, otherwise the
  * revision. The shipped JSONL backend returns only
  * `header`/`revision`/`sizeBytes`, and its revision is
@@ -81,6 +75,17 @@ const CONTEXT_WINDOW = 5;
 /** Preview and context reads are capped so one huge log cannot flood the UI. */
 const PREVIEW_MAX_UNITS = 4000;
 const CONTEXT_MESSAGE_MAX_UNITS = 4000;
+export const SEARCH_ORIGINS = Object.freeze([null, "rewind"]);
+const PREVIEW_EVENTS = 512;
+
+// Even a short logical slice can make the JSONL backend decode a full log.
+export function readableLog({ sizeBytes }) {
+  return (
+    Number.isSafeInteger(sizeBytes) &&
+    sizeBytes >= 0 &&
+    sizeBytes <= 8 * 1024 * 1024
+  );
+}
 /** Shorter terms are too noisy for typo tolerance. */
 const FUZZY_MIN_UNITS = 4;
 /** An ASCII term of at least this length may match CJK initials. */
@@ -130,10 +135,12 @@ function textBlocks(blocks) {
  * delivered as user-role messages but are not conversation content).
  *
  * @param {{ data?: { source?: { kind?: unknown } } }} event
+ * @param {boolean} native
  * @returns {boolean}
  */
-function isAuthoredUserMessage(event) {
+function isAuthoredUserMessage(event, native) {
   const kind = event?.data?.source?.kind;
+  if (native) return kind === "user";
   if (kind === undefined) return true;
   return typeof kind === "string" && AUTHORED_USER_KINDS.has(kind);
 }
@@ -158,10 +165,11 @@ function isAuthoredUserMessage(event) {
  *
  * @param {readonly unknown[]} events
  * @param {number} [baseSeq]
+ * @param {boolean} [native] Use the host's stricter user-source rule.
  * @returns {{ title: string | null, messages: SessionMessage[],
  *   updatedAt: number }}
  */
-export function collectSessionMessages(events, baseSeq = 0) {
+export function collectSessionMessages(events, baseSeq = 0, native = false) {
   let title = null;
   let updatedAt = 0;
   /** @type {SessionMessage[]} */
@@ -186,7 +194,7 @@ export function collectSessionMessages(events, baseSeq = 0) {
       const next = /** @type {{ title?: unknown }} */ (event.data ?? {}).title;
       if (typeof next === "string" && next.trim() !== "") title = next.trim();
     } else if (event.type === "user/message") {
-      if (!isAuthoredUserMessage(/** @type {any} */ (event))) continue;
+      if (!isAuthoredUserMessage(/** @type {any} */ (event), native)) continue;
       const text = textBlocks(
         /** @type {{ content?: unknown }} */ (event.data ?? {}).content,
       ).replace(/\n+$/u, "");
@@ -552,7 +560,7 @@ function fuzzyOffset(lower, term) {
  * @param {number} max
  * @returns {string}
  */
-function clipText(value, max) {
+export function clipText(value, max = CONTEXT_MESSAGE_MAX_UNITS) {
   if (value.length <= max) return value;
   let end = max - 1;
   if ((value.charCodeAt(end - 1) & 0xfc00) === 0xd800) end -= 1;
@@ -1586,6 +1594,7 @@ export function needsSupplement(query, hasExact) {
 }
 
 export class SessionSearchIndex {
+  #native;
   /** @type {any} */
   #persistence;
   /** Published entries only: safe to match and quote. */
@@ -1608,21 +1617,34 @@ export class SessionSearchIndex {
 
   /**
    * @param {any} persistence `ctx.sessionPersistence`
-   * @param {{ dir?: string }} [options] persistent cache directory; omit for a
-   *   memory-only index (used by tests and by failures detected at first use).
+   * @param {{ dir?: string, native?: boolean }} [options] Only legacy indexes
+   *   can use a persistent directory. Native supplements are always in memory.
    */
   constructor(persistence, options = {}) {
     this.#persistence = persistence;
-    this.#cache = new ConversationCache(options?.dir);
+    this.#native = options?.native === true;
+    this.#cache = new ConversationCache(
+      this.#native ? undefined : options?.dir,
+    );
   }
 
   // Read just the requested conversation for preview/context. Never publish
   // it to a global cache or open arbitrary ids supplied by the browser.
-  static async forSession(persistence, header, signal) {
+  static async forSession(persistence, snapshot, signal, preview = false) {
+    const { header, eventCount } = snapshot;
     const { id } = header;
-    const index = new SessionSearchIndex(persistence);
+    const index = new SessionSearchIndex(persistence, { native: true });
     const entry = emptyEntry(id, header.createdAt);
-    await index.#load(entry, 0, { signal, buildMasks: false });
+    const from =
+      preview && Number.isSafeInteger(eventCount)
+        ? Math.max(0, eventCount - PREVIEW_EVENTS)
+        : 0;
+    await index.#load(entry, from, {
+      signal,
+      header,
+      preview,
+      buildMasks: false,
+    });
     signal.throwIfAborted();
     index.#sessions.set(id, entry);
     return index;
@@ -1630,7 +1652,7 @@ export class SessionSearchIndex {
 
   /**
    * @returns {{ phase: string, indexed: number, total: number, chars: number,
-   *   error: string }}
+   *   error: string, incomplete?: boolean }}
    */
   get state() {
     const state = { ...this.#state };
@@ -1640,18 +1662,20 @@ export class SessionSearchIndex {
   }
 
   /**
-   * One full-or-incremental pass over every stored session.
+   * One full or incremental pass. A native supplement may limit its reads to
+   * a set of sessions; legacy passes always reconcile the entire disk cache.
    *
    * A failed pass resolves into recorded state instead of leaving the chain
    * rejected: without that, one throwing `list()` would silently stop every
    * later refresh.
    *
    * @param {AbortSignal} [signal]
+   * @param {Set<string>} [scope]
    * @returns {Promise<void>}
    */
-  refresh(signal) {
+  refresh(signal, scope) {
     this.#tail = this.#tail
-      .then(() => this.#refresh(signal))
+      .then(() => this.#refresh(signal, scope))
       .catch((error) => {
         this.#state = {
           ...this.#state,
@@ -1678,16 +1702,23 @@ export class SessionSearchIndex {
 
   /**
    * @param {AbortSignal} [signal]
+   * @param {Set<string>} [scope]
    * @returns {Promise<void>}
    */
-  async #refresh(signal) {
+  async #refresh(signal, scope) {
     const persistence = this.#persistence;
     if (!persistence?.list)
       throw new Error("session persistence is unavailable");
     const errorEpoch = this.#cache.errorEpoch;
+    signal?.throwIfAborted();
     await this.#hydrate();
-    const snapshots = await persistence.list();
-    const records = Array.isArray(snapshots) ? snapshots : [];
+    signal?.throwIfAborted();
+    const snapshots = await persistence.list({ signal });
+    const all = Array.isArray(snapshots) ? snapshots : [];
+    const records =
+      this.#native && scope
+        ? all.filter((entry) => scope.has(entry?.header?.id))
+        : all;
     const live = new Set();
     const busy = this.#state.phase === "idle" ? "building" : this.#state.phase;
     this.#state = {
@@ -1707,7 +1738,13 @@ export class SessionSearchIndex {
       const header = snapshot?.header;
       const id = header?.id;
       if (typeof id !== "string" || id === "") continue;
-      if (header.origin === "subagent") continue;
+      if (this.#native) {
+        if (!SEARCH_ORIGINS.includes(header.origin ?? null)) continue;
+        if (!readableLog(snapshot)) {
+          failures++;
+          continue;
+        }
+      } else if (header.origin === "subagent") continue;
       live.add(id);
       const createdAt = isFiniteNumber(header.createdAt) ? header.createdAt : 0;
       const count = isFiniteNumber(snapshot.eventCount)
@@ -1743,7 +1780,7 @@ export class SessionSearchIndex {
       const entry =
         plan === "append" && existing ? existing : emptyEntry(id, createdAt);
       try {
-        await this.#load(entry, entry.count, { signal });
+        await this.#load(entry, entry.count, { signal, header });
         if (entry.title === "") {
           const first = entry.messages.find((message) => message.text !== "");
           entry.title = first ? fallbackTitle(first.text) : "";
@@ -1767,7 +1804,7 @@ export class SessionSearchIndex {
         // A failed rebuild has no text to serve: drop the stale copy instead of
         // publishing content the stored log no longer contains. A failed append
         // keeps the last good prefix (and its old revision) for the next pass.
-        if (entry !== existing) {
+        if (this.#native || entry !== existing) {
           this.#sessions.delete(id);
           this.#candidates.delete(id);
         }
@@ -1785,9 +1822,13 @@ export class SessionSearchIndex {
         await this.#cache.remove(id);
       }
     }
-    for (const entry of this.#sessions.values())
-      if (entry.dirty) await this.#cache.save(entry);
-    if (!aborted) await this.#cache.probe();
+    if (!this.#native) {
+      for (const entry of this.#sessions.values()) {
+        if (signal?.aborted) break;
+        if (entry.dirty) await this.#cache.save(entry);
+      }
+      if (!aborted) await this.#cache.probe();
+    }
     // A pass that hit no cache failure proves an older complaint stale.
     if (!aborted && this.#cache.errorEpoch === errorEpoch)
       this.#cache.clearError();
@@ -1796,6 +1837,7 @@ export class SessionSearchIndex {
       indexed: this.#sessions.size,
       total: aborted ? records.length : live.size,
       chars: this.#charCount(),
+      ...(this.#native && failures > 0 ? { incomplete: true } : {}),
       error:
         !aborted && failures > 0 && this.#sessions.size === 0
           ? "no conversation could be indexed"
@@ -1878,20 +1920,36 @@ export class SessionSearchIndex {
    *
    * @param {SessionSearchEntry} entry
    * @param {number} from
-   * @param {{ signal?: AbortSignal, buildMasks?: boolean }} options
+   * @param {{ signal?: AbortSignal, buildMasks?: boolean, header: any, preview?: boolean }} options
    * @returns {Promise<void>}
    */
-  async #load(entry, from, { signal, buildMasks = true } = {}) {
+  async #load(
+    entry,
+    from,
+    { signal, buildMasks = true, header, preview = false },
+  ) {
     signal?.throwIfAborted();
     const handle = await this.#persistence.open(entry.id, "read", { signal });
     try {
       signal?.throwIfAborted();
+      if (
+        this.#native &&
+        (handle.header?.id !== entry.id ||
+          handle.header.createdAt !== header.createdAt ||
+          (handle.header.origin ?? null) !== (header.origin ?? null))
+      ) {
+        throw Object.assign(new Error("Session changed before reading"), {
+          code: "SESSION_SEARCH_SESSION_NOT_FOUND",
+        });
+      }
       const page = await handle.read(from, undefined, { signal });
       signal?.throwIfAborted();
       const events = Array.isArray(page?.events) ? page.events : [];
+      const skip = preview ? Math.max(0, events.length - PREVIEW_EVENTS) : 0;
       const { title, messages, updatedAt } = collectSessionMessages(
-        events,
-        from,
+        skip ? events.slice(skip) : events,
+        from + skip,
+        this.#native,
       );
       if (messages.length > 0) {
         entry.messages.push(...messages);
@@ -2051,6 +2109,7 @@ export class SessionSearchIndex {
       if (entry.messages[index].role !== "assistant") continue;
       if (assistant !== "") assistant += "\n";
       assistant += entry.messages[index].text;
+      if (assistant.length > PREVIEW_MAX_UNITS) break;
     }
     return {
       user: clipText(entry.messages[userAt].text, PREVIEW_MAX_UNITS),
