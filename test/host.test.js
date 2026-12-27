@@ -1,6 +1,7 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
+import { searchCacheDir } from "../search.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -70,7 +71,7 @@ function messageEvent(seq, role, text) {
         type: "user/message",
         seq,
         time: 1_000 + seq,
-        data: { content: [{ type: "text", text }] },
+        data: { source: { kind: "user" }, content: [{ type: "text", text }] },
       }
     : {
         type: "assistant/message",
@@ -88,8 +89,14 @@ function persistenceWith(sessions) {
       const found = sessions.find((session) => session.header.id === id);
       if (!found) throw new Error(`no such session: ${id}`);
       return {
-        async read(from) {
-          return { events: found.events.slice(from) };
+        header: found.header,
+        async read(from, length) {
+          return {
+            events: found.events.slice(
+              from,
+              length == null ? undefined : from + length,
+            ),
+          };
         },
         async close() {},
       };
@@ -99,7 +106,12 @@ function persistenceWith(sessions) {
 
 let caseId = 0;
 
-function setup(failure, persistence = { list: async () => [] }, native) {
+function setup(
+  failure,
+  persistence = { list: async () => [] },
+  native,
+  inject,
+) {
   caseId += 1;
   const caseHome = join(homeDir, `case-${caseId}`);
   process.env.DSH_HOME = caseHome;
@@ -116,7 +128,13 @@ function setup(failure, persistence = { list: async () => [] }, native) {
     return result;
   };
   apply({
-    get: (key) => (key === "sessionSearch" ? native : undefined),
+    inject,
+    get: (key) =>
+      key === "sessionSearch"
+        ? typeof native === "function"
+          ? native()
+          : native
+        : undefined,
     effect(callback) {
       const dispose = callback();
       if (typeof dispose === "function") disposers.push(dispose);
@@ -231,6 +249,151 @@ function service(overrides) {
   };
 }
 
+test("disabled, broken or removed native search never starts a legacy scan", async (t) => {
+  let reads = 0;
+  const data = {
+    list: async () => {
+      reads++;
+      return [];
+    },
+  };
+  for (const capabilities of [
+    () => ({ enabled: false }),
+    () => ({ enabled: true, indexedFields: ["prompt"] }),
+    () => {
+      throw new Error("provider unavailable");
+    },
+  ]) {
+    const f = setup(null, data, { capabilities });
+    t.after(f.cleanup);
+    assert.equal((await f.call()).status, 503);
+    assert.equal(
+      (await f.call({ url: `${SEARCH_ENDPOINT}?op=preview&id=a` })).status,
+      503,
+    );
+  }
+  let current = service();
+  const f = setup(null, data, () => current);
+  t.after(f.cleanup);
+  current = undefined;
+  assert.equal((await f.call()).status, 503);
+  current = service({
+    async *stream() {
+      yield { type: "done", complete: true, hasMore: false };
+    },
+  });
+  assert.equal(
+    (await f.call({ url: `${SEARCH_ENDPOINT}?q=中文` })).status,
+    200,
+  );
+  await new Promise(setImmediate);
+  assert.equal(reads, 0);
+});
+
+test("late results from a removed provider cannot publish or start a new supplement", async (t) => {
+  let unload,
+    lists = 0;
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let native = service({
+    async *stream(_, { signal }) {
+      started.resolve(signal);
+      await release.promise;
+      yield {
+        type: "matches",
+        items: [{ sessionId: "stale", match: { field: "prompt", seq: 0 } }],
+      };
+      yield { type: "done", complete: true, hasMore: false };
+    },
+  });
+  const f = setup(
+    null,
+    {
+      list: async () => {
+        lists++;
+        return [];
+      },
+    },
+    () => native,
+    (_, mount) => {
+      mount({
+        effect: (callback) => {
+          unload = callback();
+        },
+      });
+    },
+  );
+  t.after(f.cleanup);
+  const pending = f.call();
+  const signal = await started.promise;
+  unload();
+  native = service({
+    async *stream() {
+      yield { type: "done", complete: true, hasMore: false };
+    },
+  });
+  release.resolve();
+  const response = await pending;
+  await new Promise(setImmediate);
+  assert.equal(signal.aborted, true);
+  assert.equal(response.status, 503);
+  assert.doesNotMatch(response.body, /stale/);
+  assert.equal(lists, 0);
+  assert.equal(
+    (await f.call({ url: `${SEARCH_ENDPOINT}?q=中文` })).status,
+    200,
+  );
+});
+
+test("incomplete native coverage never triggers a compatibility scan", async (t) => {
+  let lists = 0;
+  const f = setup(
+    null,
+    {
+      list: async () => {
+        lists++;
+        return [];
+      },
+    },
+    service({
+      async *stream({ query }) {
+        yield { type: "progress" };
+        yield {
+          type: "matches",
+          items: [
+            {
+              sessionId: "side",
+              origin: "side",
+              match: { field: "prompt", seq: 1 },
+            },
+            { sessionId: "hidden", match: { field: "thinking" } },
+            { sessionId: "a", match: { field: "prompt", seq: 2 } },
+          ],
+        };
+        yield {
+          type: "done",
+          hasMore: false,
+          complete: false,
+          progress: { state: query },
+        };
+      },
+    }),
+  );
+  t.after(f.cleanup);
+  for (const progress of ["settled", "failed", "indexing"]) {
+    const result = payload(
+      await f.call({ url: `${SEARCH_ENDPOINT}?q=${progress}` }),
+    );
+    assert.deepEqual(
+      result.items.map((i) => i.sessionId),
+      ["a"],
+    );
+    assert.equal(result.state, progress === "indexing" ? "building" : "ready");
+    assert.equal(result.incomplete, progress !== "indexing");
+  }
+  assert.equal(lists, 0);
+});
+
 test("native search filters before limiting, preserves seq zero, never jumps to a title and stops settled polling", async (t) => {
   let calls = 0;
   const f = setup(
@@ -295,6 +458,7 @@ test("within exposes only unique prompt and response positions and validates inp
           limit: 10,
         });
         return {
+          sessionId: request.sessionId,
           complete: true,
           hasMore: false,
           items: [
@@ -327,7 +491,9 @@ test("single-session routes reject invalid, missing and subagent targets before 
     null,
     {
       stat: async (id) =>
-        id === "missing" ? undefined : { header: { id, origin: "subagent" } },
+        id === "missing"
+          ? undefined
+          : { header: { id, origin: id === "side" ? "side" : "subagent" } },
       open: unexpected,
     },
     service({ searchSession: unexpected }),
@@ -337,6 +503,7 @@ test("single-session routes reject invalid, missing and subagent targets before 
     for (const [id, status] of [
       ["..%2Fa", 400],
       ["child", 404],
+      ["side", 404],
       ["missing", 404],
     ]) {
       const url = `${SEARCH_ENDPOINT}?op=${op}&id=${id}&q=test`;
@@ -383,6 +550,161 @@ test("native preview and context read only the requested non-agent conversation"
   assert.equal(opens, 2);
 });
 
+test("large and unmeasured logs use only bounded native conversation snippets", async (t) => {
+  let opens = 0;
+  let calls = 0;
+  const snapshots = [undefined, 8 * 1024 * 1024 + 1].map((sizeBytes, i) => ({
+    ...sessionSnapshots([], String(i)),
+    sizeBytes,
+  }));
+  const f = setup(
+    null,
+    {
+      stat: async (id) => snapshots[Number(id)],
+      list: async () => snapshots,
+      open: async () => {
+        opens++;
+        throw new Error("unexpected full-log read");
+      },
+    },
+    service({
+      async *stream() {
+        yield { type: "done", complete: true, hasMore: false };
+      },
+      async searchSession({ sessionId, fields, limit, query }, { signal }) {
+        calls++;
+        assert.deepEqual(fields, ["prompt", "response"]);
+        assert.equal(query, "needle");
+        assert.equal(limit, 10);
+        assert.ok(!signal.aborted);
+        return {
+          sessionId,
+          complete: false,
+          hasMore: true,
+          items: [
+            { field: "thinking", seq: 3, snippet: "hidden" },
+            { field: "response", seq: 4, snippet: "second needle" },
+            { field: "prompt", seq: 0, snippet: "first needle" },
+            { field: "prompt", seq: 0, snippet: "duplicate" },
+            { field: "title", seq: 1, snippet: "hidden" },
+          ],
+        };
+      },
+    }),
+  );
+  t.after(f.cleanup);
+  for (const {
+    header: { id },
+  } of snapshots) {
+    const preview = payload(
+      await f.call({ url: `${SEARCH_ENDPOINT}?op=preview&id=${id}` }),
+    );
+    assert.deepEqual(preview, { ok: true, user: "", assistant: "" });
+    const run = async (offset) =>
+      payload(
+        await f.call({
+          url: `${SEARCH_ENDPOINT}?op=context&id=${id}&q=needle&offset=${offset}`,
+        }),
+      );
+    const first = await run(0);
+    assert.deepEqual(first.messages, [
+      { seq: 0, role: "user", text: "first needle", match: "exact" },
+    ]);
+    assert.equal(first.total, 2);
+    assert.equal(first.truncated, true);
+    assert.equal(first.incomplete, true);
+    assert.equal((await run(1)).seq, 4);
+    assert.deepEqual((await run(2)).messages, []);
+  }
+  assert.equal(calls, 6);
+  await f.call();
+  await new Promise(setImmediate);
+  assert.equal(payload(await f.call()).incomplete, true);
+  assert.equal(opens, 0);
+});
+
+test("native results cannot cross session identities or a replaced log", async (t) => {
+  let reads = 0,
+    closed = 0;
+  const f = setup(
+    null,
+    {
+      stat: async (id) => ({
+        header: { id, createdAt: 1 },
+        sizeBytes: id === "small" ? 1 : undefined,
+      }),
+      open: async (id) => ({
+        header: { id, createdAt: 2 },
+        read() {
+          reads++;
+        },
+        close() {
+          closed++;
+        },
+      }),
+    },
+    service({
+      searchSession: async () => ({
+        sessionId: "other",
+        complete: true,
+        items: [{ field: "prompt", seq: 1, snippet: "foreign" }],
+      }),
+    }),
+  );
+  t.after(f.cleanup);
+  for (const params of [
+    "op=preview&id=small",
+    "op=context&id=small",
+    "op=within&id=a",
+    "op=context&id=a",
+  ]) {
+    const response = await f.call({
+      url: `${SEARCH_ENDPOINT}?${params}&q=test`,
+    });
+    assert.notEqual(response.status, 200);
+    assert.doesNotMatch(response.body, /foreign/);
+  }
+  assert.equal(reads, 0);
+  assert.equal(closed, 2);
+});
+
+test("native fallback, preview and neighbors exclude approvals and unknown sources", async (t) => {
+  const events = [
+    messageEvent(0, "user", "real"),
+    messageEvent(1, "assistant", "reply"),
+    messageEvent(2, "user", "hiddenapproval"),
+    messageEvent(3, "user", "hiddenother"),
+  ];
+  events[2].data.source.kind = "user-approval";
+  delete events[3].data.source;
+  const saved = sessionSnapshots(events, "a");
+  const f = setup(
+    null,
+    { ...persistenceWith([saved]), stat: async () => saved },
+    service({
+      async *stream() {
+        yield { type: "done", complete: true, hasMore: false };
+      },
+    }),
+  );
+  t.after(f.cleanup);
+  const context = await f.call({
+    url: `${SEARCH_ENDPOINT}?op=context&id=a&q=real`,
+  });
+  assert.equal(context.status, 200);
+  assert.doesNotMatch(context.body, /hidden/);
+  assert.equal(
+    payload(await f.call({ url: `${SEARCH_ENDPOINT}?op=preview&id=a` })).user,
+    "real",
+  );
+  const lookup = () => f.call({ url: `${SEARCH_ENDPOINT}?q=hidden` });
+  await lookup();
+  await new Promise(setImmediate);
+  const result = payload(await lookup());
+  assert.equal(result.state, "ready");
+  assert.deepEqual(result.items, []);
+});
+
 test("preview cancellation reaches stat, open and read and closes the handle", async (t) => {
   const response = fakeResponse();
   let disconnect,
@@ -396,11 +718,12 @@ test("preview cancellation reaches stat, open and read and closes the handle", a
     {
       stat: async (id, options) => {
         signal = options.signal;
-        return { header: { id } };
+        return { header: { id }, sizeBytes: 128 };
       },
       open: async (id, mode, options) => {
         assert.equal(options.signal, signal);
         return {
+          header: { id },
           read: async (from, length, options) => {
             assert.equal(options.signal, signal);
             response.destroyed = true;
@@ -464,8 +787,94 @@ test("native first page is streamed; aborting the HTTP response cancels the prov
   assert.equal(payload(response.state).ok, false);
 });
 
+test("a scoped supplement opens only eligible logs and expands when more ids are requested", async (t) => {
+  const opened = [];
+  const sessions = ["a", "b", "c"].map((id) =>
+    sessionSnapshots([messageEvent(0, "user", "数据库")], id),
+  );
+  const data = persistenceWith(sessions);
+  const f = setup(
+    null,
+    {
+      ...data,
+      open(id) {
+        opened.push(id);
+        return data.open(id);
+      },
+    },
+    service({
+      async *stream() {
+        yield { type: "done", complete: true, hasMore: false };
+      },
+    }),
+  );
+  t.after(f.cleanup);
+  const run = async (ids) => {
+    const call = () =>
+      ids
+        ? f.postSearch({ q: "sjk", ids })
+        : f.call({ url: `${SEARCH_ENDPOINT}?q=sjk` });
+    let result = payload(await call());
+    for (let i = 0; i < 50 && result.state === "building"; i++) {
+      await new Promise(setImmediate);
+      result = payload(await call());
+    }
+    assert.equal(result.state, "ready");
+    return result.items.map((item) => item.sessionId).sort();
+  };
+  assert.deepEqual(await run([]), []);
+  assert.deepEqual(opened, []);
+  assert.deepEqual(await run(["a"]), ["a"]);
+  assert.deepEqual(opened, ["a"]);
+  assert.deepEqual(await run(["b"]), ["b"]);
+  assert.deepEqual(await run(["a", "b"]), ["a", "b"]);
+  assert.deepEqual(opened, ["a", "b"]);
+  assert.deepEqual(await run(), ["a", "b", "c"]);
+  assert.deepEqual(opened, ["a", "b", "c"]);
+});
+
+test("preview limits extraction to the latest 512 events even without an event count", async (t) => {
+  const events = [
+    messageEvent(0, "user", "earlier"),
+    ...Array.from({ length: 511 }, () => ({ type: "ignored" })),
+    messageEvent(512, "assistant", "recent"),
+  ];
+  const saved = sessionSnapshots(events, "a");
+  const data = persistenceWith([saved]);
+  const offsets = [];
+  const f = setup(
+    null,
+    {
+      stat: async () => saved,
+      open(id) {
+        const handle = data.open(id);
+        return {
+          ...handle,
+          read(from, ...rest) {
+            offsets.push(from);
+            return handle.read(from, ...rest);
+          },
+        };
+      },
+    },
+    service(),
+  );
+  t.after(f.cleanup);
+  for (const eventCount of [events.length, undefined]) {
+    saved.eventCount = eventCount;
+    assert.deepEqual(
+      payload(await f.call({ url: `${SEARCH_ENDPOINT}?op=preview&id=a` })),
+      { ok: true, user: "", assistant: "recent" },
+    );
+  }
+  assert.deepEqual(offsets, [1, 0]);
+});
+
 test("compatibility pass is lazy and shared; supplements native matches with initials and cross-message terms", async (t) => {
   const data = persistenceWith([
+    sessionSnapshots([messageEvent(0, "user", "数据库")], "side", {
+      origin: "side",
+    }),
     sessionSnapshots(
       [messageEvent(0, "user", "数据库"), messageEvent(1, "assistant", "系统")],
       "a",
@@ -512,6 +921,7 @@ test("compatibility pass is lazy and shared; supplements native matches with ini
   );
   assert.equal((await run("数据库 系统")).items[0].sessionId, "a");
   assert.equal(passes, 1);
+  await assert.rejects(stat(searchCacheDir()), { code: "ENOENT" });
 });
 
 test("plugin effect returns registration cleanup", () => {

@@ -3604,6 +3604,7 @@ test("a host without the context op degrades to the snippet with an explicit not
 // messages or expose the request method.
 function advancedSearchHarness({
   fetchImpl,
+  t = (key) => key,
   ids = ["a"],
   pinned = [],
   archived = [],
@@ -3769,7 +3770,7 @@ function advancedSearchHarness({
   };
   const props = {
     wide: true,
-    t: (key) => key,
+    t,
     useSessions: (select) => select(list),
     useWorkspaces: (select) => select(ws),
     useSessionStatus: (select) => select(new Map()),
@@ -3865,6 +3866,149 @@ test("the palette displays a partial UTF-8 batch before the final search frame",
     await new Promise(setImmediate);
     f.render();
     assert.equal(rows().length, 2);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("fixed filters cancel stale streams when pin or archive membership changes", async () => {
+  const calls = [];
+  const f = advancedSearchHarness({
+    ids: ["a", "b"],
+    pinned: ["a"],
+    fetchImpl: async (url, options) => {
+      if (url.includes("op=settings"))
+        return Response.json({ ok: true, settings: null });
+      const call = {
+        ids: JSON.parse(options.body).ids,
+        signal: options.signal,
+      };
+      calls.push(call);
+      return new Response(
+        new ReadableStream({
+          start(sink) {
+            call.sink = sink;
+          },
+        }),
+        { headers: { "content-type": "application/x-ndjson" } },
+      );
+    },
+  });
+  const frame = (call, value) =>
+    call.sink.enqueue(Buffer.from(JSON.stringify(value) + "\n"));
+  const hit = { sessionId: "a", match: "body", snippet: "needle" };
+  try {
+    f.open();
+    f.input().props.onChange({ target: { value: "needle" } });
+    f.render();
+    f.find(
+      (n) => n.props.className === "gp-find-filter-toggle",
+    ).props.onClick();
+    f.render();
+    f.nodes(f.find((n) => n.props.id === "gp-find-filters"))
+      .find((n) => n.props.type === "checkbox")
+      .props.onChange({ target: { checked: true } });
+    f.find((n) => n.props.className === "gp-find-archive")
+      .children.find((n) => n?.type === "input")
+      .props.onChange({ target: { checked: false } });
+    f.render();
+    await wait(SEARCH_WAIT);
+    assert.deepEqual(calls[0].ids, ["a"]);
+    frame(calls[0], { items: [hit] });
+    await new Promise(setImmediate);
+    f.render();
+    assert.equal(findRows(f).length, 1);
+    f.ws.pinnedSessionIds = ["a", "b"];
+    f.render();
+    assert.ok(calls[0].signal.aborted);
+    assert.equal(
+      findRows(f).length,
+      0,
+      "even a still-qualified old hit disappears",
+    );
+    await wait(SEARCH_WAIT);
+    assert.deepEqual(calls[1].ids, ["a", "b"]);
+    frame(calls[0], { ok: true, items: [hit] });
+    await new Promise(setImmediate);
+    f.list.ids.reverse();
+    f.render();
+    assert.equal(findRows(f).length, 0);
+    assert.equal(
+      calls[1].signal.aborted,
+      false,
+      "reordering is not a scope change",
+    );
+    f.ws.archivedSessionIds = ["a", "b"];
+    f.render();
+    assert.ok(calls[1].signal.aborted);
+    await wait(SEARCH_WAIT);
+    assert.deepEqual(calls[2].ids, []);
+    frame(calls[1], { ok: true, items: [hit] });
+    frame(calls[2], { ok: true, items: [] });
+    await new Promise(setImmediate);
+    f.render();
+    assert.equal(findRows(f).length, 0);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("only automatic index polls continue; failures and manual retries keep same-scope results", async () => {
+  const retries = [];
+  const hit = { sessionId: "a", match: "body", snippet: "needle" };
+  const f = advancedSearchHarness({
+    fetchImpl: async (url) => {
+      if (url.includes("op=settings"))
+        return Response.json({ ok: true, settings: null });
+      retries.push(new URL(url, "http://localhost").searchParams.get("retry"));
+      if (retries.length === 1)
+        return Response.json({
+          ok: true,
+          state: "building",
+          incomplete: true,
+          items: [hit],
+        });
+      if (retries.length === 2)
+        return new Response('{"items":[]}\n', {
+          headers: { "content-type": "application/x-ndjson" },
+        });
+      if (retries.length === 3)
+        return Response.json({
+          ok: true,
+          state: "building",
+          incomplete: true,
+          items: [hit],
+        });
+      return Response.json({ ok: true, state: "ready", items: [] });
+    },
+  });
+  const retry = () =>
+    f.find((n) => n.children.includes("searchRetry")).props.onClick();
+  try {
+    f.open();
+    f.input().props.onChange({ target: { value: "needle" } });
+    f.render();
+    await wait(SEARCH_WAIT);
+    f.render();
+    await wait(1250);
+    f.render();
+    await wait(SEARCH_WAIT);
+    f.render();
+    assert.deepEqual(retries, [null, "1"]);
+    assert.equal(findRows(f).length, 1);
+    for (let i = 0; i < 2; i++) {
+      retry();
+      f.render();
+      assert.equal(findRows(f).length, 1);
+      await wait(SEARCH_WAIT);
+      f.render();
+    }
+    assert.deepEqual(retries, [null, "1", null, null]);
+    assert.equal(
+      findRows(f).length,
+      0,
+      "a successful empty response replaces old results",
+    );
   } finally {
     f.dispose();
   }
@@ -4016,6 +4160,63 @@ test("a missing conversation reports that it is gone instead of an empty preview
     assert.equal(
       text(f.find((node) => node.props.className === "gp-find-context-status")),
       "contextGone",
+    );
+  } finally {
+    f.dispose();
+  }
+});
+
+test("context counts matches, not neighbors, and announces incomplete history", async () => {
+  const f = advancedSearchHarness({
+    t: (key) =>
+      key === "searchOpen" ? "Search session titles and messages" : key,
+    fetchImpl: async (url) => {
+      if (url.includes("op=settings"))
+        return Response.json({ ok: true, settings: null });
+      if (url.includes("op=context"))
+        return Response.json({
+          ok: true,
+          index: 2,
+          total: 1,
+          truncated: true,
+          incomplete: true,
+          messages: [
+            { text: "before" },
+            { text: "neighbor" },
+            { text: "needle", match: true },
+          ],
+        });
+      return Response.json({
+        ok: true,
+        items: [{ sessionId: "a", match: "body", snippet: "needle" }],
+      });
+    },
+  });
+  try {
+    f.open();
+    f.input().props.onChange({ target: { value: "needle" } });
+    f.render();
+    await wait(SEARCH_WAIT);
+    f.render();
+    f.find((n) => n.props.className === "gp-find-context-open").props.onClick({
+      stopPropagation() {},
+    });
+    await new Promise(setImmediate);
+    f.render();
+    assert.equal(
+      text(f.find((n) => n.props.className === "gp-find-context-pos")),
+      "1 / 1+",
+    );
+    assert.ok(f.find((n) => n.children[0]?.endsWith?.(" ↓")).props.disabled);
+    assert.equal(
+      text(
+        f.find(
+          (n) =>
+            n.props.className === "gp-find-context-status" &&
+            n.props.role === "status",
+        ),
+      ),
+      "partialSearch",
     );
   } finally {
     f.dispose();
