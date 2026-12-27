@@ -211,10 +211,8 @@ window.__ModuleLoader__.load({
       return timestamp >= start.getTime() && timestamp < end.getTime();
     }
     function reconcilePins(ids, saved = []) {
-      return reconcile(ids, [
-        ...ids.filter((id) => !saved.includes(id)),
-        ...saved,
-      ]);
+      const known = new Set(saved);
+      return reconcile(ids, [...ids.filter((id) => !known.has(id)), ...saved]);
     }
     function partition(ids, pinned, archived) {
       const pins = new Set(pinned),
@@ -673,7 +671,7 @@ window.__ModuleLoader__.load({
       findFailed: "Could not load older messages",
       findHint: "Enter next · Shift+Enter previous · Esc close",
       searchEntry: "Search titles and messages",
-      searchPlaceholder: "Search titles or messages",
+      searchPlaceholder: "Search titles, messages or session IDs",
       searching: "Searching session history…",
       noMatches: "No matching sessions",
       noMatchesHint: "Try fewer words or check the Archived switch.",
@@ -681,12 +679,16 @@ window.__ModuleLoader__.load({
       searchEmptyHint:
         "Search session titles and message text. Archived chats are included by default.",
       searchResults: "{n} conversations",
-      searchScopeNote: "Titles and messages only",
+      searchScopeNote: "ID prefix: 6+ characters",
       clearSearch: "Clear search",
-      searchMore: "Showing the first {n} results. Narrow your search.",
+      searchMore: "Message results truncated. Narrow your search.",
+      searchNext: "Show {n} more",
+      searchRetry: "Retry message search",
+      searchId: "Session ID",
+      searchRestoring: "Restoring conversation…",
       searchFailed: "Search failed",
       restoreFailed: "Restore failed",
-      groupSessions: "Title matches",
+      groupSessions: "Title or ID matches",
       groupWorkspaces: "Workspaces",
       groupContent: "Message matches",
       searchTabs: "Result categories",
@@ -821,19 +823,23 @@ window.__ModuleLoader__.load({
       findFailed: "加载更早的消息失败",
       findHint: "Enter 下一处 · Shift+Enter 上一处 · Esc 关闭",
       searchEntry: "搜索标题和消息",
-      searchPlaceholder: "搜索标题或消息",
+      searchPlaceholder: "搜索标题、消息或会话 ID",
       searching: "正在搜索会话历史…",
       noMatches: "无匹配会话",
       noMatchesHint: "试试减少关键词，或检查“含归档”开关。",
       searchEmptyTitle: "找一段会话",
       searchEmptyHint: "搜索会话标题和消息正文；默认包含已归档会话。",
       searchResults: "{n} 个会话",
-      searchScopeNote: "仅搜索标题与消息",
+      searchScopeNote: "会话 ID 前缀至少 6 位",
       clearSearch: "清空搜索",
-      searchMore: "仅显示前 {n} 条结果，请缩小搜索范围。",
+      searchMore: "正文结果未全部显示，请缩小搜索范围。",
+      searchNext: "再显示 {n} 条",
+      searchRetry: "重试正文搜索",
+      searchId: "会话 ID",
+      searchRestoring: "正在恢复会话…",
       searchFailed: "搜索失败",
       restoreFailed: "恢复失败",
-      groupSessions: "标题命中",
+      groupSessions: "标题或 ID 命中",
       groupWorkspaces: "工作区",
       groupContent: "正文命中",
       searchTabs: "结果分类",
@@ -1075,6 +1081,8 @@ window.__ModuleLoader__.load({
 .gp-find-group{display:flex;align-items:center;gap:8px;position:sticky;top:0;z-index:1;padding:9px 12px 4px;background:var(--dsw-alias-bg-overlay);font-size:11px;font-weight:600;letter-spacing:.03em;color:var(--gp-muted)}
 .gp-find-group .gp-find-count{margin-left:auto;height:15px;min-width:16px;font-size:9.5px}
 .gp-find-status{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 14px;font-size:12px;color:var(--dsw-alias-label-secondary)}
+.gp-find-status button{min-height:26px;padding:2px 8px;border:1px solid var(--gp-line);border-radius:6px;color:var(--dsw-alias-label-primary)}
+.gp-find-status button:hover{background:var(--gp-hover)}
 .gp-find-status-hint{color:var(--gp-muted)}
 .gp-find-hint{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:8px 14px;border-top:1px solid var(--gp-line);font-size:11px;color:var(--gp-muted)}
 .gp-find-scope-note{margin-left:auto;opacity:.9}
@@ -1172,21 +1180,22 @@ window.__ModuleLoader__.load({
         [busy, setBusy] = React.useState(false),
         [over, setOver] = React.useState(null),
         [find, setFind] = React.useState(null),
-        [hits, setHits] = React.useState(null),
+        [lastHits, setHits] = React.useState(null),
         [archiveConfirm, setArchiveConfirm] = React.useState(null),
         [reveal, setReveal] = React.useState(null),
         [revealWorkspace, setRevealWorkspace] = React.useState(null),
         [flash, setFlash] = React.useState(null),
         [flashWorkspace, setFlashWorkspace] = React.useState(null),
         [notice, setNotice] = React.useState(""),
-        [restoreError, setRestoreError] = React.useState(""),
+        [restoreStatus, setRestoreStatus] = React.useState(""),
         // Local calendar day; the Recent section is rebuilt when it changes.
         [day, setDay] = React.useState(() => dayKey(Date.now()));
       const findInput = React.useRef(null),
         findTrigger = React.useRef(null),
         findDialog = React.useRef(null),
         findComposing = React.useRef(false),
-        restorePending = React.useRef(""),
+        restorePending = React.useRef(null),
+        restoring = React.useRef(new Map()),
         scrollBox = React.useRef(null),
         foldAnchor = React.useRef(null);
       // Collapsing removes rows, so keep the clicked header at the same
@@ -1794,22 +1803,20 @@ window.__ModuleLoader__.load({
         });
       }
       const label = (id) =>
-        groups.find((g) => g.workspaceId === owner.get(id))?.title ??
-        t("ungrouped");
+        workspaceById.get(owner.get(id))?.title ?? t("ungrouped");
       const visible = (id) =>
         valid(id) && (rename?.id === id || showArchived || !archives.has(id));
       function ordered(ids, key) {
         if (prefs.mode === "hybrid" && key !== "pins")
           return reconcile(ids, prefs.orders[key]);
         if (prefs.mode === "hybrid") {
-          const fixed =
-            key === "pins"
-              ? (prefs.locked || []).filter((id) => ids.includes(id))
-              : [];
+          const available = new Set(ids),
+            fixed = (prefs.locked || []).filter((id) => available.has(id)),
+            locked = new Set(fixed);
           return [
             ...fixed,
             ...recent(
-              ids.filter((id) => !fixed.includes(id)),
+              ids.filter((id) => !locked.has(id)),
               byId,
             ),
           ];
@@ -1820,6 +1827,7 @@ window.__ModuleLoader__.load({
             ? reconcilePins(ids, prefs.orders[key])
             : reconcile(ids, prefs.orders[key]);
       }
+      const lockedPins = new Set(prefs.locked || []);
       const pinIds = ordered(
         ws.pinnedSessionIds.filter((id) => !archives.has(id)),
         "pins",
@@ -1831,6 +1839,11 @@ window.__ModuleLoader__.load({
         windowStart = localDayStart(day);
       yesterday.setDate(today.getDate() - 1);
       windowStart.setDate(today.getDate() - (prefs.recentDays ?? 7) + 1);
+      const startTime = prefs.recentWorkdays
+        ? recentWindowStart(day).getTime()
+        : windowStart.getTime();
+      const tomorrow = localDayStart(day);
+      tomorrow.setDate(today.getDate() + 1);
       const recentIds = recent(
         list.ids.filter(
           (id) =>
@@ -1839,9 +1852,8 @@ window.__ModuleLoader__.load({
             !pins.has(id) &&
             !archives.has(id) &&
             byId[id].updatedAt != null &&
-            (prefs.recentWorkdays
-              ? withinRecentDays(byId[id].updatedAt, day)
-              : byId[id].updatedAt >= windowStart.getTime()),
+            byId[id].updatedAt >= startTime &&
+            byId[id].updatedAt < tomorrow.getTime(),
         ),
         byId,
       );
@@ -2039,7 +2051,7 @@ window.__ModuleLoader__.load({
         return withoutNul.slice(0, end);
       }
       const searchText = find === null ? "" : sanitizeQuery(find.query).trim();
-      const limit = SEARCH_LIMIT;
+      const limit = find?.limit ?? SEARCH_LIMIT;
       const [searchArchive, setSearchArchive] = React.useState(() =>
         typeof prefs.searchArchived === "boolean"
           ? prefs.searchArchived
@@ -2047,9 +2059,8 @@ window.__ModuleLoader__.load({
       );
       const [searchTick, setSearchTick] = React.useState(0);
       const [findTab, setFindTab] = React.useState("all");
-      // The palette opens simple: one field, the archived scope switch and a
-      // single "Filters" disclosure. The combination inside it stays local and
-      // only narrows the rows already returned by the Host.
+      // The palette opens simple. Narrow the host query before its result cap
+      // and also check local matches against the same filters.
       const [searchFilters, setSearchFilters] = React.useState({
         open: false,
         project: "",
@@ -2060,13 +2071,17 @@ window.__ModuleLoader__.load({
       });
       const [findContext, setFindContext] = React.useState(null);
       const findContextRequest = React.useRef(null);
-      const searchFilterKey = [
+      const scopeKey = JSON.stringify([
+        searchText,
+        searchArchive,
         searchFilters.project,
         searchFilters.workspace,
         searchFilters.date,
-        searchFilters.pinned ? "1" : "0",
-        searchFilters.archived ? "1" : "0",
-      ].join("\u0000");
+        searchFilters.pinned,
+        searchFilters.archived,
+      ]);
+      // Effects run after rendering. Hide stale rows, progress and retry controls immediately.
+      const hits = lastHits?.scopeKey === scopeKey ? lastHits : null;
       React.useEffect(() => {
         if (
           typeof prefs.searchArchived === "boolean" &&
@@ -2383,17 +2398,20 @@ window.__ModuleLoader__.load({
         }
         const controller = new AbortController();
         let cancelled = false;
-        setHits((previous) => ({
-          query: searchText,
-          status: "loading",
-          items:
-            previous && previous.query === searchText ? previous.items : [],
-          hasMore: false,
-          error: "",
-          indexed:
-            previous && previous.query === searchText ? previous.indexed : 0,
-          total: previous && previous.query === searchText ? previous.total : 0,
-        }));
+        // Keep a partial page while polling, never across scopes.
+        setHits((previous) =>
+          previous?.scopeKey === scopeKey && previous.status === "building"
+            ? previous
+            : {
+                scopeKey,
+                status: "loading",
+                items: [],
+                hasMore: false,
+                error: "",
+                indexed: 0,
+                total: 0,
+              },
+        );
         const timer = setTimeout(() => {
           api
             .searchContent(searchText, controller.signal, qualifiedSearchIds())
@@ -2402,7 +2420,7 @@ window.__ModuleLoader__.load({
               const indexing =
                 result.state === "building" || result.state === "idle";
               setHits({
-                query: searchText,
+                scopeKey,
                 status: indexing ? "building" : "ready",
                 items: result.items || [],
                 hasMore: Boolean(result.truncated),
@@ -2414,7 +2432,7 @@ window.__ModuleLoader__.load({
             .catch((reason) => {
               if (cancelled || controller.signal.aborted) return;
               setHits({
-                query: searchText,
+                scopeKey,
                 status: "error",
                 items: [],
                 hasMore: false,
@@ -2429,14 +2447,7 @@ window.__ModuleLoader__.load({
           clearTimeout(timer);
           controller.abort();
         };
-      }, [
-        searchText,
-        find !== null,
-        api,
-        searchTick,
-        searchArchive,
-        searchFilterKey,
-      ]);
+      }, [scopeKey, api, searchTick]);
       // The first pass over stored conversations takes seconds; poll so results
       // fill in without making the user retype.
       React.useEffect(() => {
@@ -2461,13 +2472,14 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (find !== null) findInput.current?.focus?.();
       }, [find !== null]);
+      const results = find === null ? null : searchView();
       React.useEffect(() => {
         if (find === null || typeof document === "undefined") return;
         const node = document.querySelector?.(
           "#gp-find-results [data-active=true]",
         );
         node?.scrollIntoView?.({ block: "nearest" });
-      }, [find?.active, findTab, searchText]);
+      }, [results?.active, findTab, searchText, results?.shown[0]?.id]);
       // Keep the matched message (not just the window start) in view whenever a
       // context window or match index changes.
       React.useEffect(() => {
@@ -2501,16 +2513,15 @@ window.__ModuleLoader__.load({
             bodyRows: empty,
           };
         }
-        const terms = searchTerms,
+        const needle = normalizeSearch(searchText),
+          terms = searchTerms,
           // "Archived only" is itself a request to look inside the archive, so
           // it overrides the broader "include archived" scope switch.
           inScope = (id) =>
             searchArchive || searchFilters.archived || !archives.has(id),
           include = (id) => valid(id) && !byId[id].blank && inScope(id);
         const content =
-          hits &&
-          hits.query === searchText &&
-          (hits.status === "ready" || hits.status === "building")
+          hits?.status === "ready" || hits?.status === "building"
             ? hits.items
             : [];
         const entries = new Map(),
@@ -2544,7 +2555,7 @@ window.__ModuleLoader__.load({
           const id = item.sessionId;
           if (byId[id]) {
             if (!include(id)) return;
-          } else if (!searchArchive && archives.has(id)) return;
+          } else if (!inScope(id)) return;
           const entry = ensure(id),
             flags = searchMatchFlags(item);
           entry.order = Math.min(entry.order, index);
@@ -2600,6 +2611,11 @@ window.__ModuleLoader__.load({
           entry.archived = archives.has(id);
           entry.updatedAt = byId[id]?.updatedAt ?? entry.updatedAt;
           const rawTitle = byId[id]?.title;
+          // Short arbitrary fragments are too noisy for opaque identifiers.
+          if (needle.length >= 6 && normalizeSearch(id).startsWith(needle)) {
+            entry.idHit = true;
+            entry.titleHit = true;
+          }
           if (
             includesAllTerms(entry.title, terms) ||
             includesAllTerms(entry.orig, terms) ||
@@ -2629,7 +2645,11 @@ window.__ModuleLoader__.load({
           if (!passesSearchFilters(entry)) continue;
           const row = {
             ...entry,
-            score: titleRelevance(entry.title, terms, searchText),
+            score: entry.idHit
+              ? normalizeSearch(entry.id) === needle
+                ? 2000
+                : 1500
+              : titleRelevance(entry.title, terms, searchText),
             snippet: entry.bodyHit ? entry.snippet : "",
           };
           if (entry.titleHit) titleRows.push(row);
@@ -2704,12 +2724,23 @@ window.__ModuleLoader__.load({
               : findTab === "content"
                 ? built.bodyRows
                 : built.all;
+        const selected = find?.activeId
+          ? rows.findIndex((row) => row.id === find.activeId)
+          : -1;
+        const active = selected >= 0 ? selected : 0;
         return {
           all: { total: built.total, rows: built.all },
           counts: built.counts,
           rows,
-          shown: rows.slice(0, limit),
+          shown: rows.slice(0, Math.max(limit, active + 1)),
+          active,
         };
+      }
+      function resetFind(query = find.query) {
+        restorePending.current = null;
+        setRestoreStatus("");
+        closeFindContext();
+        setFind({ query });
       }
       function shortPath(path) {
         if (typeof path !== "string") return "";
@@ -2727,15 +2758,17 @@ window.__ModuleLoader__.load({
         closeFindContext();
         setSearchFilters((value) => ({ ...value, open: false }));
         setFindTab("all");
-        setRestoreError("");
-        setFind({ query: "", active: 0 });
+        setRestoreStatus("");
+        setFind({ query: "" });
       }
       function closeFind() {
+        restorePending.current = null;
+        findComposing.current = false;
         closeFindContext();
         setFind(null);
         setHits(null);
         setFindTab("all");
-        setRestoreError("");
+        setRestoreStatus("");
         findTrigger.current?.focus?.();
       }
       function openResult(row) {
@@ -2766,30 +2799,36 @@ window.__ModuleLoader__.load({
           openAndLocate();
           return;
         }
-        if (restorePending.current) return;
+        if (restorePending.current?.id === id) return;
         // An archived conversation cannot be opened directly: the host's
         // openSession would create a new blank conversation. Restore it to
         // its workspace first, then open it. Keep the palette open with the
         // failure if the restore is rejected.
-        restorePending.current = id;
-        setRestoreError("");
-        Promise.resolve()
-          .then(() => api.restore(id))
-          .then(
-            () => {
-              restorePending.current = "";
-              if (!mounted.current) return;
-              closeFind();
-              openAndLocate();
-            },
-            (reason) => {
-              restorePending.current = "";
-              if (!mounted.current) return;
-              setRestoreError(
-                t("restoreFailed") + ": " + String(reason?.message || reason),
-              );
-            },
-          );
+        const request = { id };
+        restorePending.current = request;
+        setRestoreStatus(t("searchRestoring"));
+        let operation = restoring.current.get(id);
+        if (!operation) {
+          operation = Promise.resolve()
+            .then(() => api.restore(id))
+            .finally(() => restoring.current.delete(id));
+          restoring.current.set(id, operation);
+        }
+        operation.then(
+          () => {
+            if (!mounted.current || restorePending.current !== request) return;
+            restorePending.current = null;
+            closeFind();
+            openAndLocate();
+          },
+          (reason) => {
+            if (!mounted.current || restorePending.current !== request) return;
+            restorePending.current = null;
+            setRestoreStatus(
+              t("restoreFailed") + ": " + String(reason?.message || reason),
+            );
+          },
+        );
       }
       function locateCurrent() {
         if (!active) return;
@@ -2837,6 +2876,14 @@ window.__ModuleLoader__.load({
           window.removeEventListener("keydown", onKey, true);
         };
       }, []);
+      function selectResult(activeId, limit) {
+        // Cancel the old navigation only. The host restoration is still shared.
+        if (restorePending.current && restorePending.current.id !== activeId) {
+          restorePending.current = null;
+          setRestoreStatus("");
+        }
+        setFind({ ...find, activeId, limit });
+      }
       function findKeys(e) {
         if (
           e.isComposing ||
@@ -2845,45 +2892,38 @@ window.__ModuleLoader__.load({
           findComposing.current
         )
           return;
-        const target = e.target,
-          tag = String(target?.tagName || "").toLowerCase(),
-          insideTabs = Boolean(
-            target?.closest?.('[role="tablist"],[role="tab"]'),
-          ),
-          checkbox = tag === "input" && target?.type === "checkbox",
-          // Tabs, the archive checkbox, the clear button and the result rows
-          // own their Enter key. Only the search field and the results region
-          // fall through to the palette's open-the-active-row behavior.
-          control =
-            tag === "button" ||
-            tag === "a" ||
-            tag === "summary" ||
-            checkbox ||
-            insideTabs;
-        const { shown: rows } = searchView(),
-          active = find === null ? 0 : find.active;
-        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-          if (insideTabs || checkbox) return;
+        if (
+          e.defaultPrevented ||
+          e.altKey ||
+          e.ctrlKey ||
+          e.metaKey ||
+          e.shiftKey
+        )
+          return;
+        const tag = e.target?.tagName?.toLowerCase();
+        if (
+          tag &&
+          tag !== "dialog" &&
+          (tag !== "input" || e.target.type !== "search")
+        )
+          return;
+        const { rows, active } = results;
+        if (!rows.length) return;
+        if (e.key === "Enter") {
           e.preventDefault();
-          const delta = e.key === "ArrowDown" ? 1 : -1;
-          setFind(
-            (f) =>
-              f && {
-                ...f,
-                active: Math.max(
-                  0,
-                  Math.min(Math.max(0, rows.length - 1), f.active + delta),
-                ),
-              },
-          );
-        } else if (e.key === "Enter") {
-          if (control) return;
-          const row = rows[Math.min(active, Math.max(0, rows.length - 1))];
-          if (row) {
-            e.preventDefault();
-            openResult(row);
-          }
+          openResult(rows[active]);
+          return;
         }
+        const delta = { ArrowDown: 1, ArrowUp: -1, PageDown: 10, PageUp: -10 }[
+          e.key
+        ];
+        if (!Number.isInteger(delta)) return;
+        e.preventDefault();
+        const next = Math.max(0, Math.min(rows.length - 1, active + delta));
+        selectResult(
+          rows[next].id,
+          Math.max(limit, Math.ceil((next + 1) / SEARCH_LIMIT) * SEARCH_LIMIT),
+        );
       }
       function target(key, ids, rowId, e) {
         const id = drag.current;
@@ -3065,7 +3105,7 @@ window.__ModuleLoader__.load({
           }
         }, 400);
       }
-      function row(id, key, ids, fixed = false) {
+      function row(id, key, ids, fixed = false, members = ids) {
         if (!visible(id)) return null;
         const archived = archives.has(id),
           status = statuses.get(id),
@@ -3084,6 +3124,38 @@ window.__ModuleLoader__.load({
             !archived &&
             !byId[id].blank &&
             status?.completionUnread === true;
+        const fixedOrder = key === "pins" && prefs.mode === "hybrid";
+        const movable =
+          !fixed && eligible(id) && (!fixedOrder || lockedPins.has(id));
+        // Move within the visible group without displacing interleaved groups.
+        function stepRow(delta) {
+          if (
+            !movable ||
+            busy ||
+            lock.current ||
+            rename ||
+            selected.length ||
+            prefsRef.current !== prefs ||
+            ws.phase !== "ready" ||
+            ws.state === "loading"
+          )
+            return;
+          const items = shownIds(key, members),
+            index = items.indexOf(id);
+          const neighbor = items[index + delta];
+          if (index < 0 || !neighbor) return;
+          const swap = (x) => (x === id ? neighbor : x === neighbor ? id : x);
+          if (fixedOrder) {
+            if (lockedPins.has(neighbor))
+              update({ locked: prefs.locked.map(swap) });
+            return;
+          }
+          const orders = { ...prefs.orders, [key]: ids.map(swap) };
+          update({
+            mode: prefs.mode === "recent" ? "manual" : prefs.mode,
+            orders,
+          });
+        }
         const unread = status?.completionUnread === true;
         const markAllowed =
           !archived && (!api.can || api.can(id, "sessionStatus/mark"));
@@ -3256,6 +3328,26 @@ window.__ModuleLoader__.load({
                   "button",
                   {
                     className: "gp-title",
+                    "aria-keyshortcuts": !movable
+                      ? undefined
+                      : "Alt+ArrowUp Alt+ArrowDown",
+                    onKeyDown: (e) => {
+                      if (
+                        !movable ||
+                        !e.altKey ||
+                        e.metaKey ||
+                        e.ctrlKey ||
+                        e.shiftKey ||
+                        e.isComposing ||
+                        e.repeat ||
+                        !["ArrowUp", "ArrowDown"].includes(e.key)
+                      )
+                        return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      hidePreview();
+                      stepRow(e.key === "ArrowUp" ? -1 : 1);
+                    },
                     "aria-disabled": archived && !selected.length,
                     "aria-label": displayTitle(id),
                     "aria-describedby":
@@ -3378,7 +3470,9 @@ window.__ModuleLoader__.load({
                   ? ["navigateWorkspace"]
                   : []),
                 archived ? "restore" : "archive",
-                ...(fixed ? [] : ["up", "down"]),
+                ...(movable || (fixedOrder && eligible(id))
+                  ? ["up", "down"]
+                  : []),
                 "alias",
                 "project",
                 "select",
@@ -3457,19 +3551,24 @@ window.__ModuleLoader__.load({
                               ? [...(prefs.locked || []), id]
                               : (prefs.locked || []).filter((x) => x !== id),
                         });
-                      run(async () => {
-                        if (action === "up" || action === "down") {
-                          const visibleIds = ids.filter((x) => visible(x));
-                          const i = visibleIds.indexOf(id);
+                      if (action === "up" || action === "down") {
+                        if (movable) return stepRow(action === "up" ? -1 : 1);
+                        // Preserve the menu's existing hybrid promotion for unfixed pins.
+                        if (fixedOrder && eligible(id)) {
+                          const index = members.indexOf(id);
                           reorder(
                             key,
                             ids,
                             id,
                             action === "up"
-                              ? visibleIds[Math.max(0, i - 1)]
-                              : visibleIds[i + 2],
+                              ? members[Math.max(0, index - 1)]
+                              : members[index + 2],
                           );
-                        } else if (action === "archive") await archive(id);
+                        }
+                        return;
+                      }
+                      run(async () => {
+                        if (action === "archive") await archive(id);
                         else await api[action](id);
                       });
                     },
@@ -3493,10 +3592,12 @@ window.__ModuleLoader__.load({
         update({ workspaceOrder: move(workspaceIds, id, before) });
       }
       function foldWorkspaces(except) {
-        const next = { ...fold };
-        for (const g of workspaceGroups)
-          next[g.workspaceId] = except !== true && g.workspaceId !== except;
-        setFold(next);
+        setFold((current) => {
+          const next = { ...current };
+          for (const g of workspaceGroups)
+            next[g.workspaceId] = except !== true && g.workspaceId !== except;
+          return next;
+        });
       }
       function bucket(name, caption, items, key) {
         if (!items.length) return null;
@@ -3509,7 +3610,13 @@ window.__ModuleLoader__.load({
               className: "gp-bucket",
               disabled: Boolean(rename),
               "aria-expanded": !fold[name],
-              onClick: () => setFold({ ...fold, [name]: !fold[name] }),
+              onClick: (event) =>
+                toggleFold(event?.currentTarget, () =>
+                  setFold((current) => ({
+                    ...current,
+                    [name]: !current[name],
+                  })),
+                ),
             },
             fold[name] ? "▸" : "▾",
             caption,
@@ -3517,7 +3624,13 @@ window.__ModuleLoader__.load({
           ),
           !fold[name] &&
             items.map((id) =>
-              row(id, key, key === "pins" ? pinIds : items, key === "recent"),
+              row(
+                id,
+                key,
+                key === "pins" ? pinIds : items,
+                key === "recent",
+                items,
+              ),
             ),
         );
       }
@@ -4467,9 +4580,8 @@ window.__ModuleLoader__.load({
               },
             },
             (() => {
-              const { all, counts, rows, shown } = searchView(),
-                total = rows.length,
-                active = Math.min(find.active, Math.max(0, shown.length - 1));
+              const { all, counts, rows, shown, active } = results,
+                total = rows.length;
               const filterCount = searchFilterCount(),
                 projectOptions = Array.from(
                   new Set(
@@ -4484,34 +4596,21 @@ window.__ModuleLoader__.load({
                 })),
                 applyFilter = (patch) => {
                   setSearchFilters((value) => ({ ...value, ...patch }));
-                  setFind((value) => (value ? { ...value, active: 0 } : value));
+                  resetFind();
                 };
               const pending =
-                searchText !== "" &&
-                (!hits ||
-                  hits.query !== searchText ||
-                  hits.status === "loading");
-              const failed =
-                hits && hits.query === searchText && hits.status === "error"
-                  ? hits.error
-                  : "";
-              const ready =
-                Boolean(hits) &&
-                hits.query === searchText &&
-                hits.status === "ready";
-              const building =
-                Boolean(hits) &&
-                hits.query === searchText &&
-                hits.status === "building";
+                searchText !== "" && (!hits || hits.status === "loading");
+              const failed = hits?.status === "error" ? hits.error : "";
+              const ready = hits?.status === "ready";
+              const building = hits?.status === "building";
               const indexedText =
                 hits && hits.total > 0
                   ? t("searchIndexing")
                       .replace("{i}", String(hits.indexed))
                       .replace("{n}", String(hits.total))
                   : t("searchIndexingFirst");
-              const statusText = restoreError
-                ? restoreError
-                : pending && shown.length === 0
+              const statusText =
+                pending && shown.length === 0
                   ? t("searching")
                   : failed
                     ? t("searchFailed") + ": " + failed
@@ -4526,13 +4625,15 @@ window.__ModuleLoader__.load({
                         : "";
               const empty = searchText === "",
                 matchKey = (row) =>
-                  row.titleHit && row.bodyHit
-                    ? "matchBoth"
-                    : row.bodyHit
-                      ? "matchBody"
-                      : row.titleHit
-                        ? "matchTitle"
-                        : "matchWorkspace",
+                  row.idHit
+                    ? "searchId"
+                    : row.titleHit && row.bodyHit
+                      ? "matchBoth"
+                      : row.bodyHit
+                        ? "matchBody"
+                        : row.titleHit
+                          ? "matchTitle"
+                          : "matchWorkspace",
                 groupCount = (group) =>
                   all.rows.filter((row) => row.group === group).length;
               return h(
@@ -4573,8 +4674,7 @@ window.__ModuleLoader__.load({
                       findComposing.current = false;
                     },
                     onChange: (e) => {
-                      setRestoreError("");
-                      setFind({ ...find, query: e.target.value, active: 0 });
+                      resetFind(e.target.value);
                     },
                   }),
                   searchText !== ""
@@ -4587,8 +4687,7 @@ window.__ModuleLoader__.load({
                           "aria-label": t("clearSearch"),
                           onClick: () => {
                             findInput.current?.focus?.();
-                            setRestoreError("");
-                            setFind({ ...find, query: "", active: 0 });
+                            resetFind("");
                           },
                         },
                         "×",
@@ -4630,6 +4729,7 @@ window.__ModuleLoader__.load({
                         checked: searchArchive,
                         onChange: (e) => {
                           const next = e.target.checked;
+                          resetFind();
                           setSearchArchive(next);
                           update({ searchArchived: next });
                           try {
@@ -5023,6 +5123,14 @@ window.__ModuleLoader__.load({
                                 "span",
                                 { className: "gp-find-title" },
                                 ...markedRuns(row.title),
+                                row.idHit
+                                  ? h(
+                                      "span",
+                                      { className: "gp-find-orig" },
+                                      " · ",
+                                      ...markedRuns(row.id),
+                                    )
+                                  : null,
                                 row.orig
                                   ? h(
                                       "span",
@@ -5101,6 +5209,12 @@ window.__ModuleLoader__.load({
                         ];
                       }),
                 ),
+                restoreStatus &&
+                  h(
+                    "div",
+                    { className: "gp-find-status", role: "status" },
+                    restoreStatus,
+                  ),
                 statusText
                   ? h(
                       "div",
@@ -5110,6 +5224,19 @@ window.__ModuleLoader__.load({
                         title: failed ? hits.error : undefined,
                       },
                       statusText,
+                      failed
+                        ? h(
+                            "button",
+                            {
+                              type: "button",
+                              onClick: () => {
+                                findInput.current?.focus?.();
+                                setSearchTick((tick) => tick + 1);
+                              },
+                            },
+                            t("searchRetry"),
+                          )
+                        : null,
                       ready &&
                         shown.length === 0 &&
                         all.rows.length === 0 &&
@@ -5123,12 +5250,34 @@ window.__ModuleLoader__.load({
                         : null,
                     )
                   : null,
+                total > shown.length &&
+                  h(
+                    "div",
+                    { className: "gp-find-status" },
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        onClick: () => {
+                          findInput.current?.focus?.();
+                          selectResult(
+                            rows[shown.length].id,
+                            shown.length + SEARCH_LIMIT,
+                          );
+                        },
+                      },
+                      t("searchNext").replace(
+                        "{n}",
+                        String(Math.min(SEARCH_LIMIT, total - shown.length)),
+                      ),
+                    ),
+                  ),
                 ready &&
-                  (hits.hasMore || total > shown.length) &&
+                  hits.hasMore &&
                   h(
                     "div",
                     { className: "gp-find-status", role: "status" },
-                    t("searchMore").replace("{n}", String(limit)),
+                    t("searchMore"),
                   ),
                 h(
                   "div",
@@ -5148,18 +5297,23 @@ window.__ModuleLoader__.load({
                     role: "tablist",
                     "aria-label": t("searchTabs"),
                     onKeyDown: (e) => {
-                      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight")
+                      if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey)
                         return;
-                      e.preventDefault();
                       const at = SEARCH_TABS.indexOf(findTab),
-                        delta = e.key === "ArrowRight" ? 1 : -1,
-                        next =
-                          SEARCH_TABS[
-                            (at + delta + SEARCH_TABS.length) %
-                              SEARCH_TABS.length
-                          ];
-                      setFindTab(next);
-                      setFind({ ...find, active: 0 });
+                        count = SEARCH_TABS.length;
+                      const index = {
+                        Home: 0,
+                        End: count - 1,
+                        ArrowLeft: (at + count - 1) % count,
+                        ArrowRight: (at + 1) % count,
+                      }[e.key];
+                      if (!Number.isInteger(index)) return;
+                      e.preventDefault();
+                      setFindTab(SEARCH_TABS[index]);
+                      resetFind();
+                      e.currentTarget
+                        ?.querySelectorAll?.('[role="tab"]')
+                        [index]?.focus();
                     },
                   },
                   SEARCH_TABS.map((key) =>
@@ -5174,7 +5328,7 @@ window.__ModuleLoader__.load({
                         tabIndex: findTab === key ? 0 : -1,
                         onClick: () => {
                           setFindTab(key);
-                          setFind({ ...find, active: 0 });
+                          resetFind();
                         },
                       },
                       t(SEARCH_TAB_LABELS[key]),
@@ -5439,6 +5593,7 @@ window.__ModuleLoader__.load({
         field = React.useRef(null),
         ranges = React.useRef([]),
         indexRef = React.useRef(0),
+        pendingHistory = React.useRef(null),
         openRef = React.useRef(false);
       const [open, setOpen] = React.useState(false),
         [query, setQuery] = React.useState(""),
@@ -5463,7 +5618,15 @@ window.__ModuleLoader__.load({
         if (scroll) scrollLocalRangeIntoView(sessionId, ranges.current[at]);
       }
 
+      React.useEffect(() => {
+        setNote("");
+        return () => {
+          pendingHistory.current = null;
+          clearLocalFindHighlights();
+        };
+      }, [sessionId]);
       function close() {
+        pendingHistory.current = null;
         setOpen(false);
         ranges.current = [];
         indexRef.current = 0;
@@ -5523,11 +5686,20 @@ window.__ModuleLoader__.load({
       }, [open]);
 
       async function loadOlder() {
+        if (pendingHistory.current) return;
+        const request = {};
+        pendingHistory.current = request;
         setNote(t("findLoading"));
         const before = localTranscriptLength(sessionId);
         try {
-          await api?.loadOlder?.(sessionId);
+          const loaded = await api.loadOlder(sessionId);
+          if (pendingHistory.current !== request) return;
+          if (loaded === false) {
+            setNote(t("findFailed"));
+            return;
+          }
           await nextLocalFindPaint();
+          if (pendingHistory.current !== request) return;
           setTick((n) => n + 1);
           setNote(
             localTranscriptLength(sessionId) === before
@@ -5535,7 +5707,10 @@ window.__ModuleLoader__.load({
               : "",
           );
         } catch (e) {
-          setNote(`${t("findFailed")}: ${e?.message ?? e}`);
+          if (pendingHistory.current === request)
+            setNote(`${t("findFailed")}: ${e?.message ?? e}`);
+        } finally {
+          if (pendingHistory.current === request) pendingHistory.current = null;
         }
       }
 
@@ -5619,12 +5794,19 @@ window.__ModuleLoader__.load({
               },
               "✕",
             ),
-            note ? h("div", { className: "gp-local-find-note" }, note) : null,
+            note
+              ? h(
+                  "div",
+                  { className: "gp-local-find-note", role: "status" },
+                  note,
+                )
+              : null,
             h(
               "button",
               {
                 type: "button",
                 className: "gp-local-find-btn gp-local-find-more",
+                disabled: note === t("findLoading"),
                 onClick: loadOlder,
               },
               t("findMore"),
@@ -5678,12 +5860,13 @@ window.__ModuleLoader__.load({
               inject: () => ({
                 api: {
                   loadOlder: async (sessionId) => {
-                    const binding = ctx.sessions.binding(sessionId);
-                    if (
-                      binding &&
-                      typeof binding.session?.loadOlder === "function"
-                    )
-                      await binding.session.loadOlder();
+                    const session = ctx.sessions.binding(sessionId)?.session;
+                    if (typeof session?.loadOlder !== "function") return false;
+                    await session.loadOlder();
+                    // alpha.2 can report failure through the snapshot; older bindings may omit this status.
+                    return (
+                      session.getSnapshot?.()?.historyLoadStatus !== "error"
+                    );
                   },
                 },
               }),

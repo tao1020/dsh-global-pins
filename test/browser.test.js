@@ -486,13 +486,14 @@ function setup({
       },
     },
   };
-  function render() {
+  function render(onFirstFrame) {
     let count = 0;
     do {
       assert.ok(count++ < 20, "hook effects must settle");
       dirty = false;
       cursor = 0;
       tree = component(props);
+      if (count === 1 && typeof onFirstFrame === "function") onFirstFrame();
       while (effects.length) effects.shift()();
     } while (dirty);
     return tree;
@@ -4145,6 +4146,399 @@ test("opening a message search hit loads history, scrolls to the node and marks 
       false,
       "palette closed after the hit opened",
     );
+  } finally {
+    f.dispose();
+  }
+});
+
+function typeSearch(f, value) {
+  findInput(f).props.onChange({ target: { value } });
+  f.render();
+}
+function resultKey(f, key) {
+  findDialog(f).props.onKeyDown({
+    key,
+    target: { tagName: "INPUT", type: findInput(f).props.type },
+    preventDefault() {},
+  });
+  f.render();
+}
+const activeResult = (f) =>
+  findRows(f).find((n) => n.props["aria-selected"])?.props.key;
+
+test("navigation: ID prefix uses local summaries, prioritizes exact IDs, and excludes subagents", () => {
+  const ids = ["abcdef12", "abcdef", "abcdef34", "name"];
+  const f = setup({ ids, pinned: [] });
+  try {
+    for (const id of ids) f.list.byId[id].title = "other";
+    f.list.byId.name.title = "abcdef";
+    f.list.byId.abcdef34.origin = "subagent";
+    openFind(f);
+    typeSearch(f, "ABCDE");
+    assert.deepEqual(
+      findRows(f).map((n) => n.props.key),
+      ["name"],
+    );
+    typeSearch(f, "ABCDEF");
+    assert.deepEqual(
+      findRows(f).map((n) => n.props.key),
+      ["abcdef", "abcdef12", "name"],
+    );
+    assert.ok(
+      f.nodes(findRows(f)[0]).some((n) => n.children.includes("searchId")),
+    );
+  } finally {
+    f.dispose();
+  }
+});
+
+test("navigation: local matches past 50 are reachable via button and keyboard", () => {
+  const ids = Array.from({ length: 106 }, (_, i) => `row-${i}`);
+  const f = setup({ ids, pinned: [] });
+  try {
+    for (const id of ids) f.list.byId[id].title = "match";
+    openFind(f);
+    typeSearch(f, "match");
+    assert.equal(findRows(f).length, 50);
+    f.find((n) => n.children.includes("searchNext")).props.onClick();
+    f.render();
+    assert.equal(findRows(f).length, 100);
+    assert.equal(activeResult(f), ids[50]);
+    for (let i = 0; i < 6; i++) resultKey(f, "PageDown");
+    assert.equal(activeResult(f), ids.at(-1));
+    assert.equal(findRows(f).length, 106);
+    resultKey(f, "PageUp");
+    assert.equal(activeResult(f), ids[95]);
+    typeSearch(f, "mat");
+    assert.equal(findRows(f).length, 50);
+    assert.equal(activeResult(f), ids[0]);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("navigation: late result insertion keeps the chosen session rather than the old index", async () => {
+  const f = setup({
+    ids: ["a", "b", "c"],
+    pinned: [],
+    search: async () => ({
+      items: [{ sessionId: "c", match: "title", hits: 0 }],
+    }),
+  });
+  try {
+    f.list.byId.a.title = "other";
+    f.ws.items[0].title = "needle";
+    openFind(f);
+    typeSearch(f, "needle");
+    resultKey(f, "ArrowDown");
+    const selected = activeResult(f);
+    assert.equal(selected, "b");
+    await wait(SEARCH_WAIT);
+    await settle(f);
+    assert.equal(activeResult(f), selected);
+    assert.equal(
+      findInput(f).props["aria-activedescendant"],
+      "gp-find-option-2",
+    );
+    resultKey(f, "Enter");
+    assert.deepEqual(f.openCalls, [selected]);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("navigation: filter selects own Enter and arrows; tab keyboard focus follows selection", () => {
+  const f = setup();
+  try {
+    openFind(f);
+    typeSearch(f, "Workspace");
+    for (const key of ["ArrowDown", "Enter", "PageDown"])
+      findDialog(f).props.onKeyDown({
+        key,
+        target: { tagName: "SELECT" },
+        preventDefault: () => assert.fail("select intercepted"),
+      });
+    assert.deepEqual(f.openCalls, []);
+    let focused = -1;
+    const tabs = () =>
+      f.nodes(findDialog(f)).filter((n) => n.props.role === "tab");
+    for (const [key, index] of [
+      ["End", 3],
+      ["ArrowRight", 0],
+      ["ArrowLeft", 3],
+      ["Home", 0],
+    ]) {
+      f.nodes(findDialog(f))
+        .find((n) => n.props.role === "tablist")
+        .props.onKeyDown({
+          key,
+          preventDefault() {},
+          currentTarget: {
+            querySelectorAll: () =>
+              tabs().map((_, i) => ({ focus: () => (focused = i) })),
+          },
+        });
+      f.render();
+      assert.equal(focused, index);
+      assert.equal(tabs()[index].props.tabIndex, 0);
+    }
+  } finally {
+    f.dispose();
+  }
+});
+
+test("navigation: closing or replacing a restore intent prevents a stale jump and shares in-flight work", async () => {
+  let done;
+  const f = setup({
+    ids: ["old", "other"],
+    pinned: [],
+    archived: ["old"],
+    restore: () => new Promise((resolve) => (done = resolve)),
+  });
+  try {
+    openFind(f);
+    typeSearch(f, "old");
+    resultKey(f, "Enter");
+    await settle(f);
+    findDialog(f).props.onCancel({ preventDefault() {} });
+    f.render();
+    openFind(f);
+    typeSearch(f, "old");
+    resultKey(f, "Enter");
+    await settle(f);
+    assert.deepEqual(f.restoreCalls, ["old"]);
+    typeSearch(f, "other");
+    resultKey(f, "Enter");
+    done();
+    await settle(f);
+    assert.deepEqual(f.openCalls, ["other"]);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("navigation: retry a failed message query without retyping", async () => {
+  let calls = 0;
+  const f = setup({
+    search: async () =>
+      ++calls === 1
+        ? { ok: false, error: "offline" }
+        : { items: [{ sessionId: "a", snippet: "needle" }] },
+  });
+  try {
+    openFind(f);
+    typeSearch(f, "needle");
+    await wait(SEARCH_WAIT);
+    await settle(f);
+    f.find((n) => n.children.includes("searchRetry")).props.onClick();
+    f.render();
+    await wait(SEARCH_WAIT);
+    await settle(f);
+    assert.equal(activeResult(f), "a");
+    assert.deepEqual(
+      f.searchCalls.map((x) => x.query),
+      ["needle", "needle"],
+    );
+  } finally {
+    f.dispose();
+  }
+});
+
+test("navigation: switching scope hides stale errors even before the next search effect", async () => {
+  const f = setup({ search: async () => ({ ok: false, error: "offline" }) });
+  try {
+    openFind(f);
+    typeSearch(f, "needle");
+    await wait(SEARCH_WAIT);
+    await settle(f);
+    const canRetry = () =>
+      f.nodes().some((node) => node.children.includes("searchRetry"));
+    assert.ok(canRetry());
+    const scope = f
+      .find((node) => node.props.className === "gp-find-archive")
+      .children.find((child) => child?.type === "input");
+    scope.props.onChange({ target: { checked: !scope.props.checked } });
+    f.render(() => assert.equal(canRetry(), false));
+    assert.equal(canRetry(), false);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("navigation: polling retains partial body hits only within the same scope", async () => {
+  const f = setup({
+    search: async () => ({
+      state: "building",
+      items: [{ sessionId: "a", snippet: "needle" }],
+    }),
+  });
+  try {
+    openFind(f);
+    typeSearch(f, "needle");
+    await wait(SEARCH_WAIT);
+    await settle(f);
+    assert.equal(activeResult(f), "a");
+    await wait(1250);
+    f.render();
+    assert.equal(activeResult(f), "a");
+    typeSearch(f, "different");
+    assert.equal(findRows(f).length, 0);
+  } finally {
+    f.dispose();
+  }
+});
+
+const pinKey = (f, id, key) => {
+  f.nodes(f.row(id))
+    .find((n) => n.props.className === "gp-title")
+    .props.onKeyDown({
+      key,
+      altKey: true,
+      preventDefault() {},
+      stopPropagation() {},
+    });
+  f.render();
+};
+test("navigation: grouped pin moves preserve interleaved members and repeated fold changes compose", () => {
+  const ids = ["a", "b", "c"];
+  const f = setup({ ids, pinned: ids });
+  try {
+    f.external({
+      ...f.saved(),
+      view: "custom",
+      groups: ["one", "two"],
+      memberships: { a: "one", b: "two", c: "one" },
+    });
+    pinKey(f, "c", "ArrowUp");
+    assert.deepEqual(f.saved().orders.pins, ["c", "b", "a"]);
+    pinKey(f, "c", "ArrowUp");
+    assert.deepEqual(f.saved().orders.pins, ["c", "b", "a"]);
+    const buckets = f.nodes().filter((n) => n.props.className === "gp-bucket");
+    assert.equal(buckets.length, 2);
+    for (const n of buckets) n.props.onClick();
+    f.render();
+    assert.deepEqual(f.saved().fold, {
+      "custom:one": true,
+      "custom:two": true,
+    });
+  } finally {
+    f.dispose();
+  }
+});
+
+test("navigation: hybrid keyboard reorder never fixes a neighboring recent pin", () => {
+  const ids = ["a", "b", "c"];
+  const f = setup({ ids, pinned: ids });
+  try {
+    f.external({ ...f.saved(), mode: "hybrid", locked: ["a", "b"] });
+    pinKey(f, "a", "ArrowDown");
+    assert.deepEqual(f.saved().locked, ["b", "a"]);
+    pinKey(f, "a", "ArrowDown");
+    pinKey(f, "c", "ArrowUp");
+    assert.deepEqual(f.saved().locked, ["b", "a"]);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("navigation: recent calendar and workday windows both exclude tomorrow", () => {
+  const f = setup({ ids: ["a", "b"], pinned: [] });
+  try {
+    f.list.byId.a.updatedAt = Date.now();
+    const tomorrow = new Date();
+    tomorrow.setHours(24, 0, 0, 0);
+    f.list.byId.b.updatedAt = +tomorrow;
+    f.tab("recent");
+    for (const recentWorkdays of [false, true]) {
+      f.external({ ...f.saved(), recentWorkdays });
+      const recent = f.find((n) => n.props.className === "gp-group gp-recent");
+      assert.deepEqual(
+        f
+          .nodes(recent)
+          .filter((n) => n.props.className === "gp-row")
+          .map((n) => n.props["data-session"]),
+        ["a"],
+      );
+    }
+  } finally {
+    f.dispose();
+  }
+});
+
+for (const [action, index] of [
+  ["ArrowDown", 1],
+  ["PageDown", 10],
+  ["searchNext", 50],
+]) {
+  test(`restore race: ${action} supersedes navigation but not restoration`, async () => {
+    let finish;
+    const ids = Array.from({ length: 51 }, (_, i) => `item-${i}`);
+    const f = setup({
+      ids,
+      pinned: [],
+      archived: [ids[0]],
+      restore: () => new Promise((resolve) => (finish = resolve)),
+    });
+    try {
+      for (const id of ids) f.list.byId[id].title = "match";
+      openFind(f);
+      typeSearch(f, "match");
+      resultKey(f, "Enter");
+      await settle(f);
+      if (action === "searchNext") {
+        f.find((n) => n.children.includes(action)).props.onClick();
+        f.render();
+      } else resultKey(f, action);
+      assert.equal(activeResult(f), ids[index]);
+      finish();
+      await settle(f);
+      assert.deepEqual(f.restoreCalls, [ids[0]]);
+      assert.deepEqual(f.ws.archivedSessionIds, []);
+      assert.deepEqual(f.openCalls, []);
+      assert.equal(activeResult(f), ids[index]);
+      assert.ok(!f.nodes().some((n) => n.children.includes("searchRestoring")));
+      resultKey(f, "Enter");
+      assert.deepEqual(f.openCalls, [ids[index]]);
+    } finally {
+      f.dispose();
+    }
+  });
+}
+
+test("restore race: failed restore and failed content search retain independent errors and retry", async () => {
+  let calls = 0;
+  const f = setup({
+    ids: ["old"],
+    pinned: [],
+    archived: ["old"],
+    search: async () =>
+      ++calls === 1 ? { ok: false, error: "offline" } : { items: [] },
+    restore: async () => {
+      throw Error("restore rejected");
+    },
+  });
+  try {
+    openFind(f);
+    typeSearch(f, "old");
+    await wait(SEARCH_WAIT);
+    await settle(f);
+    findRows(f)[0].props.onClick();
+    await settle(f);
+    const hasStatus = (message) =>
+      f
+        .nodes()
+        .some((n) => n.props.role === "status" && n.children.includes(message));
+    assert.ok(hasStatus("restoreFailed: restore rejected"));
+    assert.ok(hasStatus("searchFailed: offline"));
+    f.find((n) => n.children.includes("searchRetry")).props.onClick();
+    f.render();
+    await wait(SEARCH_WAIT);
+    await settle(f);
+    assert.equal(calls, 2);
+    assert.ok(!hasStatus("searchFailed: offline"));
+    assert.ok(hasStatus("restoreFailed: restore rejected"));
+    assert.deepEqual(f.restoreCalls, ["old"]);
+    assert.deepEqual(f.openCalls, []);
   } finally {
     f.dispose();
   }

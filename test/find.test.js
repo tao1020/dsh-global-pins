@@ -7,7 +7,7 @@ import vm from "node:vm";
 // searches the rendered transcript, paints matches with the CSS Custom
 // Highlight API, and pages older history through the Host session API. This
 // harness mounts only that header component.
-function setup() {
+function setup(session) {
   let plugin, header, messages, headerApi;
   const hooks = [],
     effects = [],
@@ -100,6 +100,7 @@ function setup() {
     },
   );
   plugin.apply({
+    sessions: { binding: () => (session ? { session } : undefined) },
     effect: (fn) => fn(),
     locale: {
       register: (_ns, values) => {
@@ -148,6 +149,7 @@ function setup() {
   render();
   return {
     find,
+    render,
     nodes,
     messages: messages.en,
     test: plugin.test,
@@ -207,4 +209,52 @@ test("find matching counts matches and cycles between previous and next", () => 
   assert.equal(f.test.stepMatch(5, 0, 1), 0);
   for (const key of ["findPlaceholder", "findMore", "findLoading", "findHint"])
     assert.ok(f.messages[key], `${key} must be localized`);
+});
+
+test("alpha.2 history failures are not empty history; legacy loadOlder remains supported", async () => {
+  const loadOlder = async () => {};
+  for (const [session, failed] of [
+    [undefined, true],
+    [{ loadOlder, getSnapshot: () => ({ historyLoadStatus: "error" }) }, true],
+    [{ loadOlder }, false],
+  ]) {
+    const f = setup(session);
+    f.clickOpen();
+    await f
+      .find((n) => n.children.includes(f.messages.findMore))
+      .props.onClick();
+    f.render();
+    assert.equal(
+      f.find((n) => n.props.role === "status").children[0],
+      failed ? f.messages.findFailed : f.messages.findMoreNone,
+    );
+  }
+});
+
+test("an older history load cannot update a reopened find bar", async () => {
+  let resolve,
+    calls = 0;
+  const f = setup({
+    loadOlder: () => {
+      calls++;
+      return new Promise((done) => (resolve = done));
+    },
+  });
+  f.clickOpen();
+  const click = f.find((n) => n.children.includes(f.messages.findMore)).props
+    .onClick;
+  const task = click();
+  await click();
+  f.render();
+  assert.equal(calls, 1);
+  assert.equal(
+    f.find((n) => n.children.includes(f.messages.findMore)).props.disabled,
+    true,
+  );
+  f.press({ key: "Escape" });
+  f.clickOpen();
+  resolve();
+  await task;
+  f.render();
+  assert.ok(!f.nodes().some((n) => n.props.role === "status"));
 });
