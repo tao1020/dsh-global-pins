@@ -1,6 +1,16 @@
 // Mutations use the same Host business operations as the sidebar; no workspace
 // membership or permission data is written by this plugin.
-import { SessionSearchIndex, searchCacheDir } from "./search.js";
+import {
+  SessionSearchIndex,
+  searchCacheDir,
+  needsSupplement,
+} from "./search.js";
+import {
+  provider,
+  searchNative,
+  mergeResults,
+  within,
+} from "./native-search.js";
 import {
   createSettingsStore,
   SETTINGS_LIMITS,
@@ -19,6 +29,7 @@ export const SEARCH_ENDPOINT = "/api/local-global-pins/search";
 
 /** How often the conversation index looks for new or changed sessions. */
 const REFRESH_INTERVAL_MS = 20_000;
+const SUPPLEMENT_IDLE_MS = 5 * 60_000;
 /** Delay the first pass so start-up work is not slowed by a full read. */
 const FIRST_PASS_DELAY_MS = 2_000;
 
@@ -250,6 +261,8 @@ function readSessionId(url) {
   const id = url.searchParams.get("id") ?? "";
   if (id === "") throw new HttpError(400, "id is required");
   if (id.length > MAX_ID_CHARS) throw new HttpError(400, "id is too long");
+  if (id === "." || id === ".." || /[\\/\0]/u.test(id) || !id.trim())
+    throw new HttpError(400, "invalid session id");
   return id;
 }
 
@@ -426,28 +439,44 @@ export function apply(ctx) {
     }),
   );
 
-  // Conversation index: keeps a copy of every stored session's title and
-  // user/assistant text so the search field can substring-match CJK phrases and
-  // archived sessions, which the built-in session-query index cannot. The copy
-  // is persisted in a user-private cache so a restart does not re-read every
-  // session log; nothing in it is searchable until persistence confirms it.
-  const index = new SessionSearchIndex(ctx.sessionPersistence, {
-    dir: searchCacheDir(),
-  });
+  // Older hosts keep their existing warm index. Native hosts only refresh
+  // the compatibility index on demand; one shared pass survives query changes.
+  const createIndex = () =>
+    new SessionSearchIndex(ctx.sessionPersistence, {
+      dir: searchCacheDir(),
+    });
+  let index = createIndex();
+  let lastSupplement = 0;
+  const lifetime = new AbortController();
+  let refreshing = false;
+  let refreshedAt = 0;
+  function refresh() {
+    if (refreshing || lifetime.signal.aborted) return;
+    refreshing = true;
+    void index.refresh(lifetime.signal).finally(() => {
+      refreshing = false;
+      refreshedAt = Date.now();
+    });
+  }
   ctx.effect(() => {
-    const controller = new AbortController();
-    const first = setTimeout(
-      () => void index.refresh(controller.signal),
-      FIRST_PASS_DELAY_MS,
-    );
-    const timer = setInterval(
-      () => void index.refresh(controller.signal),
-      REFRESH_INTERVAL_MS,
-    );
+    const warmLegacy = () => {
+      if (!provider(ctx)) return refresh();
+      // Discard idle in-memory transcripts, not the validated disk cache.
+      if (
+        !refreshing &&
+        refreshedAt &&
+        Date.now() - Math.max(lastSupplement, refreshedAt) >= SUPPLEMENT_IDLE_MS
+      ) {
+        index = createIndex();
+        refreshedAt = 0;
+      }
+    };
+    const first = setTimeout(warmLegacy, FIRST_PASS_DELAY_MS);
+    const timer = setInterval(warmLegacy, REFRESH_INTERVAL_MS);
     first.unref?.();
     timer.unref?.();
     return () => {
-      controller.abort();
+      lifetime.abort();
       clearTimeout(first);
       clearInterval(timer);
     };
@@ -455,40 +484,97 @@ export function apply(ctx) {
 
   const store = createSettingsStore();
 
-  const sendSearchResult = (response, state, found) => {
-    sendJson(response, 200, {
+  const handleSearch = async (request, response, url, signal, filter) => {
+    const query = (filter?.query ?? url.searchParams.get("q") ?? "").trim();
+    const limit =
+      filter?.limit ??
+      Math.max(
+        1,
+        Math.min(
+          MAX_SEARCH_LIMIT,
+          Math.trunc(Number(url.searchParams.get("limit"))) || 20,
+        ),
+      );
+    const ids = filter?.ids;
+    const options = ids ? { filter: { sessionIds: ids } } : {};
+    const native = provider(ctx);
+    let state = index.state;
+    let found;
+    const stream = request.headers.accept === "application/x-ndjson";
+    const partial = (items) => {
+      if (!stream) return;
+      if (!response.headersSent)
+        response.writeHead(200, {
+          "content-type": "application/x-ndjson",
+          "cache-control": "no-store",
+        });
+      response.write(JSON.stringify({ items }) + "\n");
+    };
+    if (!native) {
+      if (!refreshing && Date.now() - refreshedAt >= REFRESH_INTERVAL_MS)
+        refresh();
+      found = index.search(query, limit, options);
+    } else if (!query || ids?.length === 0) {
+      state = { phase: "ready" };
+      found = { items: [], truncated: false };
+    } else {
+      if (query.length > MAX_QUERY_CHARS || query.includes("\0"))
+        throw new HttpError(400, "invalid search query");
+      const result = await searchNative(
+        native,
+        {
+          query,
+          limit,
+          ids,
+          continuation: url.searchParams.get("retry") === "1",
+        },
+        signal,
+        partial,
+      );
+      const indexing =
+        !result.complete && result.progress?.state === "indexing";
+      state = {
+        phase: indexing ? "building" : "ready",
+        ...result.progress?.counts,
+        incomplete: !result.complete && !indexing,
+      };
+      found = result;
+      if (
+        result.items.length < limit &&
+        !result.truncated &&
+        needsSupplement(query, result.items.length > 0)
+      ) {
+        lastSupplement = Date.now();
+        if (lastSupplement - refreshedAt >= REFRESH_INTERVAL_MS) refresh();
+        if (refreshing) {
+          state = { ...index.state, phase: "building" };
+        } else {
+          found = mergeResults(
+            result,
+            index.search(query, limit, {
+              ...options,
+              fuzzy: !result.items.length && !indexing,
+            }),
+            limit,
+          );
+          if (index.state.error) state.incomplete = true;
+        }
+      }
+    }
+    const body = {
       ok: true,
       state: state.phase,
-      indexed: state.indexed,
-      total: state.total,
-      chars: state.chars,
-      error: state.error,
+      indexed: state.indexed ?? 0,
+      total: state.total ?? 0,
+      chars: state.chars ?? 0,
+      error: state.error ?? "",
+      incomplete: state.incomplete,
       items: found.items,
-      hits: found.total,
+      hits: found.total ?? found.items.length,
       truncated: found.truncated,
-    });
-  };
-
-  const handleSearch = (response, url) => {
-    const query = url.searchParams.get("q") ?? "";
-    const limit = Number(url.searchParams.get("limit") ?? "20");
-    const state = index.state;
-    const found = index.search(query, limit);
-    sendSearchResult(response, state, found);
-  };
-
-  const handleSearchWrite = async (request, response) => {
-    requireSidebarWrite(request);
-    const { query, limit, ids } = readSearchRequest(
-      await readBody(request, MAX_SEARCH_BODY_BYTES),
-    );
-    const state = index.state;
-    // An empty `ids` is a real filter that matches nothing; the index already
-    // treats a present-but-empty sessionIds set that way.
-    const found = index.search(query, limit, {
-      filter: { sessionIds: ids },
-    });
-    sendSearchResult(response, state, found);
+    };
+    if (response.headersSent) response.end(JSON.stringify(body) + "\n");
+    else sendJson(response, 200, body);
   };
 
   const handleSettingsRead = async (response) => {
@@ -545,9 +631,31 @@ export function apply(ctx) {
     });
   };
 
-  const handlePreview = (response, url) => {
+  const conversationHeader = async (id, signal) => {
+    const snapshot = await ctx.sessionPersistence.stat(id, { signal });
+    signal.throwIfAborted();
+    const header = snapshot?.header;
+    if (header?.id !== id || header.origin === "subagent")
+      throw new HttpError(404, "session not found");
+    return header;
+  };
+
+  const conversation = async (id, signal) => {
+    if (!provider(ctx)) return index;
+    const header = await conversationHeader(id, signal);
+    return SessionSearchIndex.forSession(
+      ctx.sessionPersistence,
+      header,
+      signal,
+    );
+  };
+
+  const handlePreview = async (response, url, signal) => {
     const id = readSessionId(url);
-    const preview = requireIndexMethod(index, "preview")(id);
+    const preview = requireIndexMethod(
+      await conversation(id, signal),
+      "preview",
+    )(id);
     if (!preview) throw new HttpError(404, "session not found");
     sendJson(response, 200, {
       ok: true,
@@ -556,11 +664,15 @@ export function apply(ctx) {
     });
   };
 
-  const handleContext = (response, url) => {
+  const handleContext = async (response, url, signal) => {
     const id = readSessionId(url);
     const query = url.searchParams.get("q") ?? "";
     const offset = readOffset(url);
-    const found = requireIndexMethod(index, "context")(id, query, offset);
+    const found = requireIndexMethod(await conversation(id, signal), "context")(
+      id,
+      query,
+      offset,
+    );
     if (!found) throw new HttpError(404, "session not found");
     sendJson(response, 200, {
       ok: true,
@@ -576,6 +688,10 @@ export function apply(ctx) {
       kind: "exact",
       path: SEARCH_ENDPOINT,
       handler: async (request, response) => {
+        const connection = new AbortController();
+        const cancel = () => connection.abort();
+        response.once?.("close", cancel);
+        const signal = AbortSignal.any([connection.signal, lifetime.signal]);
         try {
           const method = request.method ?? "GET";
           if (method !== "GET" && method !== "HEAD" && method !== "POST") {
@@ -614,7 +730,11 @@ export function apply(ctx) {
               return;
             }
             if (op === "search") {
-              await handleSearchWrite(request, response);
+              requireSidebarWrite(request);
+              const filter = readSearchRequest(
+                await readBody(request, MAX_SEARCH_BODY_BYTES),
+              );
+              await handleSearch(request, response, url, signal, filter);
               return;
             }
             sendJson(response, 404, {
@@ -625,16 +745,33 @@ export function apply(ctx) {
           }
           switch (url.searchParams.get("op") ?? "search") {
             case "search":
-              handleSearch(response, url);
+              await handleSearch(request, response, url, signal);
               return;
+            case "within": {
+              const id = readSessionId(url);
+              const query = url.searchParams.get("q")?.trim();
+              if (
+                !query ||
+                query.length > MAX_QUERY_CHARS ||
+                query.includes("\0")
+              )
+                throw new HttpError(400, "invalid search query");
+              const native = provider(ctx);
+              if (!native)
+                throw new HttpError(501, "within search unavailable");
+              await conversationHeader(id, signal);
+              const result = await within(native, id, query, signal);
+              sendJson(response, 200, { ok: true, ...result });
+              return;
+            }
             case "settings":
               await handleSettingsRead(response);
               return;
             case "preview":
-              handlePreview(response, url);
+              await handlePreview(response, url, signal);
               return;
             case "context":
-              handleContext(response, url);
+              await handleContext(response, url, signal);
               return;
             default:
               sendJson(response, 400, {
@@ -643,7 +780,13 @@ export function apply(ctx) {
               });
           }
         } catch (error) {
-          if (response.writableEnded) return;
+          if (response.writableEnded || response.destroyed) return;
+          if (response.headersSent) {
+            response.end(
+              JSON.stringify({ ok: false, error: "search interrupted" }) + "\n",
+            );
+            return;
+          }
           if (error instanceof HttpError) {
             sendJson(response, error.statusCode, {
               ok: false,
@@ -652,6 +795,8 @@ export function apply(ctx) {
             return;
           }
           sendJson(response, 500, { ok: false, error: "internal error" });
+        } finally {
+          response.off?.("close", cancel);
         }
       },
     }),

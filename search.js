@@ -1575,6 +1575,16 @@ function describeError(error) {
   return String(error ?? "unknown error");
 }
 
+// Native search matches within a field, not across messages or by initials.
+export function needsSupplement(query, hasExact) {
+  const terms = queryTerms(query);
+  return (
+    terms.length > 1 ||
+    terms.some(initialsTerm) ||
+    (!hasExact && terms.length === 1 && terms[0].length >= FUZZY_MIN_UNITS)
+  );
+}
+
 export class SessionSearchIndex {
   /** @type {any} */
   #persistence;
@@ -1604,6 +1614,18 @@ export class SessionSearchIndex {
   constructor(persistence, options = {}) {
     this.#persistence = persistence;
     this.#cache = new ConversationCache(options?.dir);
+  }
+
+  // Read just the requested conversation for preview/context. Never publish
+  // it to a global cache or open arbitrary ids supplied by the browser.
+  static async forSession(persistence, header, signal) {
+    const { id } = header;
+    const index = new SessionSearchIndex(persistence);
+    const entry = emptyEntry(id, header.createdAt);
+    await index.#load(entry, 0, { signal, buildMasks: false });
+    signal.throwIfAborted();
+    index.#sessions.set(id, entry);
+    return index;
   }
 
   /**
@@ -1721,7 +1743,7 @@ export class SessionSearchIndex {
       const entry =
         plan === "append" && existing ? existing : emptyEntry(id, createdAt);
       try {
-        await this.#load(entry, entry.count);
+        await this.#load(entry, entry.count, { signal });
         if (entry.title === "") {
           const first = entry.messages.find((message) => message.text !== "");
           entry.title = first ? fallbackTitle(first.text) : "";
@@ -1737,6 +1759,10 @@ export class SessionSearchIndex {
         this.#sessions.set(id, entry);
         this.#candidates.delete(id);
       } catch {
+        if (signal?.aborted) {
+          aborted = true;
+          break;
+        }
         failures += 1;
         // A failed rebuild has no text to serve: drop the stale copy instead of
         // publishing content the stored log no longer contains. A failed append
@@ -1852,12 +1878,16 @@ export class SessionSearchIndex {
    *
    * @param {SessionSearchEntry} entry
    * @param {number} from
+   * @param {{ signal?: AbortSignal, buildMasks?: boolean }} options
    * @returns {Promise<void>}
    */
-  async #load(entry, from) {
-    const handle = await this.#persistence.open(entry.id, "read");
+  async #load(entry, from, { signal, buildMasks = true } = {}) {
+    signal?.throwIfAborted();
+    const handle = await this.#persistence.open(entry.id, "read", { signal });
     try {
-      const page = await handle.read(from);
+      signal?.throwIfAborted();
+      const page = await handle.read(from, undefined, { signal });
+      signal?.throwIfAborted();
       const events = Array.isArray(page?.events) ? page.events : [];
       const { title, messages, updatedAt } = collectSessionMessages(
         events,
@@ -1865,9 +1895,11 @@ export class SessionSearchIndex {
       );
       if (messages.length > 0) {
         entry.messages.push(...messages);
-        if (entry.masksReady)
-          for (const message of messages) addTextMasks(entry, message.text);
-        else ensureMasks(entry);
+        if (buildMasks) {
+          if (entry.masksReady)
+            for (const message of messages) addTextMasks(entry, message.text);
+          else ensureMasks(entry);
+        }
         entry.dirty = true;
       }
       const next = from + events.length;

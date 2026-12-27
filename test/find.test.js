@@ -94,6 +94,7 @@ function setup(session) {
         }
       },
       localStorage: { getItem: () => null, setItem() {} },
+      AbortController,
       setTimeout,
       clearTimeout,
       requestAnimationFrame: (fn) => fn(),
@@ -177,6 +178,63 @@ test("the header carries one in-conversation find button", () => {
     false,
     "the bar starts closed",
   );
+});
+
+test("unrendered matches load through the exact seq and expose navigation failures", async () => {
+  const calls = [];
+  const f = setup({
+    loadThrough: async (seq) => {
+      calls.push(seq);
+      throw new Error("history");
+    },
+  });
+  f.api.within = async (id, query) => {
+    assert.deepEqual([id, query], ["s1", "older"]);
+    return { complete: true, items: [{ seq: 0 }, { seq: 7 }] };
+  };
+  f.api.chatSnapshot = () => null;
+  f.clickOpen();
+  f.find((n) => n.type === "input").props.onChange({
+    currentTarget: { value: "older" },
+  });
+  f.render();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  f.render();
+  assert.equal(
+    f.find((n) => n.props.role === "status").children[0],
+    f.messages.locateFailed,
+  );
+  f.find((n) => n.props.title === f.messages.findNext).props.onClick();
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, [0, 7]);
+  f.press({ key: "Escape" });
+});
+
+test("closing find aborts pending native history and ignores late hits", async () => {
+  const f = setup();
+  let signal, finish;
+  f.api.within = (id, query, token) => {
+    signal = token;
+    return new Promise((resolve) => {
+      finish = resolve;
+    });
+  };
+  f.clickOpen();
+  f.find((n) => n.type === "input").props.onChange({
+    currentTarget: { value: "later" },
+  });
+  f.render();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  f.press({ key: "Escape" });
+  assert.ok(signal.aborted);
+  finish({ items: [{ seq: 3 }] });
+  await new Promise(setImmediate);
+  f.clickOpen();
+  assert.equal(
+    f.find((n) => n.props.className === "gp-local-find-count").children[0],
+    f.messages.findNone,
+  );
+  f.press({ key: "Escape" });
 });
 
 test("the find button opens the local bar and Escape closes it", () => {
