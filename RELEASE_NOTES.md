@@ -1,3 +1,10 @@
+# v1.7.1
+
+- On hosts with native search, keep supplemental matches in memory instead of writing a second plaintext index. Existing caches are not deleted; keep them private.
+- Apply session filters before reading logs. Exclude side and subagent sessions, approvals, tool data and reasoning. Cancel stale requests when the scope or native service changes.
+- Limit previews to the latest 512 events. Skip supplemental reads and previews for logs over 8 MiB or of unknown size. Report partial coverage and count matches rather than neighboring messages.
+- Restart DSH after updating so the Host and sidebar use the same version. Older hosts without the native service retain the compatibility index.
+
 # v1.7.0
 
 - Global search now streams results from the DSH native search service when available. Pinyin initials, cross-message terms and typo matching use the compatibility index on demand. Older hosts retain local search.
