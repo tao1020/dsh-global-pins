@@ -1,4 +1,12 @@
-# v1.6.0
+# v1.7.0
+
+- Global search now streams results from the DSH native search service when available. Pinyin initials, cross-message terms and typo matching use the compatibility index on demand. Older hosts retain local search.
+- In-conversation find adds indexed history to visible matches. Both search entry points load and highlight the matched message and report navigation failures.
+- Edit workspace folders and names with the native DSH dialog when permitted. Recent now offers three calendar days separately from three working days.
+- Includes the session ID search, grouped navigation and restore fixes prepared for v1.6.0 below.
+- Restart DSH after updating so the Host and sidebar run the same version. Keep both search caches private; they can contain plaintext conversation text. Older messages without user source metadata may not appear in native search.
+
+# v1.6.0 (included in v1.7.0)
 
 - Find loaded conversations by full session ID or a prefix of at least six characters. Page through local results beyond the first 50 and keep the selection when message hits arrive.
 - Changing the query or selection during archive restoration no longer opens the old result. Retry message search separately from restoration.
