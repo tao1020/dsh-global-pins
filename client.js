@@ -854,6 +854,7 @@ window.__ModuleLoader__.load({
       retrySave: "Retry",
       reloadSettings: "Reload from disk",
       discardChanges: "Discard unsaved changes and load settings from disk?",
+      installationDirectory: "DSH updates can replace files in this installation folder. Add it as a workspace anyway?",
       approval: "Waiting for approval",
       question: "Waiting for an answer",
       planReview: "Waiting for plan review",
@@ -1019,6 +1020,7 @@ window.__ModuleLoader__.load({
       retrySave: "重试",
       reloadSettings: "重新读取",
       discardChanges: "放弃未保存的修改，重新读取磁盘设置？",
+      installationDirectory: "这个文件夹位于 DSH 安装目录内，更新时里面的文件可能被覆盖。仍要添加为工作区吗？",
       approval: "等待审批",
       question: "等待回答",
       planReview: "等待确认计划",
@@ -1804,11 +1806,14 @@ window.__ModuleLoader__.load({
         }
       }
       function addWorkspace() {
+        const create = (path) => api.create(path, () =>
+          mounted.current && window.confirm(`${t("installationDirectory")}\n\n${path}`) === true,
+        );
         const manual = () =>
           setEditor({
             label: t("path"),
             value: "",
-            submit: (path) => api.create(path),
+            submit: create,
           });
         if (!canPickDirectory || !api.pickDirectory) return manual();
         return run(async () => {
@@ -1821,7 +1826,7 @@ window.__ModuleLoader__.load({
           }
           // Cancellation is not a request to enter a path manually.
           if (mounted.current && typeof path === "string" && path.trim())
-            await api.create(path);
+            await create(path);
         });
       }
       async function run(fn) {
@@ -6690,8 +6695,16 @@ window.__ModuleLoader__.load({
                       : typeof ctx.uiWorkspace.pickDirectory === "function"
                         ? () => ctx.uiWorkspace.pickDirectory()
                         : null,
-                  create: async (path) => {
-                    const g = await ctx.workspaces.create({ path });
+                  create: async (path, confirmInstallation) => {
+                    let g;
+                    try {
+                      g = await ctx.workspaces.create({ path });
+                    } catch (error) {
+                      if (error?.name !== "WorkspaceCreateError" ||
+                          error.rpcError?.code !== "workspace/installation-directory") throw error;
+                      if (!confirmInstallation()) return;
+                      g = await ctx.workspaces.create({ path, acceptInstallationDirectory: true });
+                    }
                     await ctx.uiWorkspace.openWorkspace(g.workspaceId);
                   },
                   canEditWorkspace: (id) =>
