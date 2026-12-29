@@ -2787,6 +2787,33 @@ test("workspace rows keep the in-place actions without workspace navigation", ()
   }
 });
 
+test("pins tab explains expiry and reflects host unpins without changing the workspace", () => {
+  for (const [locale, hint] of [
+    ["zh", /超过 5 天/],
+    ["en", /more than 5 days/],
+  ]) {
+    const f = setup({ ids: ["a", "b"], pinned: ["a"], locale });
+    try {
+      const tab = () => f.find((n) => n.props["data-tab"] === "pins").props;
+      assert.match(tab()["aria-description"], hint);
+      assert.ok(tab().title.endsWith(tab()["aria-description"]));
+      assert.match(tab()["aria-label"], / · 1$/);
+      f.ws.pinnedSessionIds = [];
+      f.render();
+      assert.match(tab()["aria-label"], / · 0$/);
+      const empty = f.find((n) => n.props.className === "gp-note gp-empty");
+      assert.match(empty.children[0], hint);
+      assert.match(empty.children[0], /重新置顶|pin it again/);
+      assert.deepEqual(f.ws.items[0].sessionIds, ["a", "b"]);
+      assert.deepEqual(f.unpinCalls, []);
+      assert.deepEqual(f.markCalls, []);
+      assert.deepEqual(f.archiveCalls, []);
+    } finally {
+      f.dispose();
+    }
+  }
+});
+
 test("workspace tab folds shortcuts without losing search or workspace tools", () => {
   const f = setup({ ids: ["a", "b"], pinned: ["a"] });
   try {
