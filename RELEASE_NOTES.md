@@ -1,5 +1,7 @@
-# v1.8.1
+# v1.9.0
 
+- Automatic sidebar badges show readable project and module names on up to two lines at the same 18 px height. Manual aliases, colors and filters are preserved.
+- Conversations lose their pin after five days of inactivity. Background bookkeeping does not extend the deadline. Unpinning does not delete the conversation or change its workspace.
 - On DSH 0.4.1-alpha.1, adding a folder inside the installation directory now warns that updates can replace its files. Only an explicit confirmation retries the same folder, once. Canceling leaves it unopened.
 - Ordinary folders, older hosts and tool permissions are unchanged.
 
