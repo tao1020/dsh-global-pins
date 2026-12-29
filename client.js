@@ -736,6 +736,8 @@ window.__ModuleLoader__.load({
       failed: "Failed",
       pins: "Pinned",
       pinsTab: "Pins",
+      pinExpiry:
+        "After more than 5 days of inactivity, a conversation is unpinned. You can pin it again from its workspace.",
       recentTab: "Recent",
       activity: "Activity",
       activityEmpty: "Nothing waiting, failed, unread or running.",
@@ -753,7 +755,7 @@ window.__ModuleLoader__.load({
       recent: "Last updated",
       recentSessions: "Recent",
       manual: "Manual order",
-      empty: "Pin a conversation or drag it here",
+      empty: "Pin a conversation or drag it here.",
       emptyRecent: "No conversations in the last 3 working days",
       searchOpen: "Search session titles and messages",
       findOpen: "Find in this conversation",
@@ -904,6 +906,8 @@ window.__ModuleLoader__.load({
       failed: "执行失败",
       pins: "全局置顶",
       pinsTab: "置顶",
+      pinExpiry:
+        "超过 5 天没有活动的会话会自动取消置顶，可在原工作区重新置顶。",
       recentTab: "最近",
       activity: "动态",
       activityEmpty: "暂无待处理、失败、未读或运行中的会话",
@@ -921,7 +925,7 @@ window.__ModuleLoader__.load({
       recent: "最近更新",
       recentSessions: "最近会话",
       manual: "手动排序",
-      empty: "置顶会话或拖拽到这里",
+      empty: "把会话拖到这里即可置顶。",
       emptyRecent: "最近三个工作日还没有会话活动",
       searchOpen: "搜索会话标题和消息",
       findOpen: "在会话中查找",
@@ -4097,7 +4101,11 @@ window.__ModuleLoader__.load({
       function pinList() {
         const visiblePins = pinIds.filter(visible);
         if (!visiblePins.length)
-          return h("div", { className: "gp-note gp-empty" }, t("empty"));
+          return h(
+            "div",
+            { className: "gp-note gp-empty" },
+            t("empty") + " " + t("pinExpiry"),
+          );
         if (!prefs.view || prefs.view === "flat")
           return visiblePins.map((id) => row(id, "pins", pinIds));
         const buckets = new Map();
@@ -4882,10 +4890,15 @@ window.__ModuleLoader__.load({
                     id === "activity"
                       ? description
                       : description + " · " + count,
+                  "aria-description":
+                    id === "pins" ? t("pinExpiry") : undefined,
                   title:
                     id === "activity"
                       ? description
-                      : description + " · " + count,
+                      : description +
+                        " · " +
+                        count +
+                        (id === "pins" ? "\n" + t("pinExpiry") : ""),
                   onClick: () => showView(id),
                 },
                 caption,

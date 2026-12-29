@@ -19,6 +19,7 @@ import {
   SETTINGS_LIMITS,
   SettingsError,
 } from "./settings.js";
+import { startPinExpiry } from "./pin-expiry.js";
 
 export const inject = [
   "tools",
@@ -453,7 +454,7 @@ export function apply(ctx) {
     ctx.tools.register({
       name: "global_pins_manage",
       description:
-        "Pin, unpin, archive or restore a session; create or rename a workspace; rename a session. Pinning never changes workspace membership. Archive refuses running work rather than stopping it. Returns the committed result. Fork creates a child at the latest completed turn without automatic migration, navigation or title increment. Sorting is a local view preference.",
+        "Pin, unpin, archive or restore a session; create or rename a workspace; rename a session. Pins expire after more than 5 days of inactivity without changing workspace membership. Archive refuses running work rather than stopping it. Returns the committed result. Fork creates a child at the latest completed turn without automatic migration, navigation or title increment. Sorting is a local view preference.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -545,6 +546,7 @@ export function apply(ctx) {
     }),
   );
 
+  ctx.effect(() => startPinExpiry(ctx));
   const indexes = searchIndexes(ctx);
   const lifetime = new AbortController();
   ctx.effect(() => () => lifetime.abort());
