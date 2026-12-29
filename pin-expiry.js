@@ -12,9 +12,35 @@ function expiry(time) {
   return time + FIVE_DAYS + 1; // Exactly 120 hours is still pinned.
 }
 
+// Bookkeeping (e.g. goal changes or seed markers) can follow the last turn.
+// Keep the common case to one event and page backwards only when necessary.
+async function lastActivity(data, end, signal) {
+  let page = 1;
+  while (end > 0) {
+    signal.throwIfAborted();
+    const from = Math.max(0, end - page);
+    const events = await data.readEvents(from, end);
+    if (events.length !== end - from) return;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const event = events[i];
+      if (event?.seq !== from + i) return;
+      if (
+        [
+          "user/message",
+          "assistant/message",
+          "turn/start",
+          "turn/end",
+        ].includes(event.type)
+      )
+        return expiry(event.time);
+    }
+    end = from;
+    page = 32;
+  }
+}
+
 // The list's updatedAt is only a lower bound (last human prompt or creation).
-// It can defer a check, never authorize an unpin. Read only the last stored
-// event at the observed cut, excluding any synthetic interrupted-turn closers.
+// It can defer a check, never authorize an unpin. Exclude synthetic closers.
 async function checkActivity(ctx, sessionId, signal) {
   const snapshot = await ctx.sessionPersistence.stat(sessionId, { signal });
   signal.throwIfAborted();
@@ -49,9 +75,9 @@ async function checkActivity(ctx, sessionId, signal) {
       end > cursor + 1
     )
       return;
-    const [last] = await data.readEvents(end - 1, end);
-    if (last?.seq !== end - 1) return;
-    const due = expiry(last.time);
+    const due = await lastActivity(data, end, signal);
+    if (due == null) return;
+    signal.throwIfAborted();
     if (due > Date.now()) return { next: due };
 
     // Sample execution state last. A changed cursor invalidates the read,
