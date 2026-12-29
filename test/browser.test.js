@@ -152,6 +152,7 @@ function setup({
   allowPicker = true,
   workspaceCreated = () => {},
   workspaceOpened = () => {},
+  startSession = () => {},
   editProject,
   rename = async () => ({ ok: true }),
   search = async () => ({ state: "ready", items: [], truncated: false }),
@@ -167,6 +168,7 @@ function setup({
   loadThrough = async () => {},
   sessionsBinding = () => undefined,
   document = undefined,
+  IntersectionObserver,
 } = {}) {
   let component,
     plugin,
@@ -307,6 +309,7 @@ function setup({
     AbortController,
     setTimeout,
     clearTimeout,
+    IntersectionObserver,
     ...(document === undefined ? {} : { document }),
   };
   // The client runs as a sandboxed script with the same globals a browser tab
@@ -316,7 +319,7 @@ function setup({
     fs.readFileSync(new URL("../client.js", import.meta.url), "utf8"),
     sandbox,
   );
-  let messages, injected, header;
+  let messages, injected, header, replyEnd;
   const renameCalls = [],
     openCalls = [];
   const services = {
@@ -325,7 +328,7 @@ function setup({
       pickDirectory: hostPicker,
       openWorkspace: workspaceOpened,
       openSession: (id) => openCalls.push(id),
-      startSession: () => {},
+      startSession,
       forkSession: async (id, _onCreated, options) => {
         forkCalls.push([id, options]);
         return fork(id, options);
@@ -399,6 +402,8 @@ function setup({
               );
               component = fn;
               injected = options.inject();
+            } else if (options.name === "conversation.chat.turnTail") {
+              replyEnd = fn;
             } else {
               assert.equal(
                 options.name,
@@ -437,6 +442,7 @@ function setup({
     items: [{ workspaceId: "w", title: "Workspace", sessionIds: ids }],
   };
   const list = {
+    phase: "ready",
     ids,
     byId: Object.fromEntries(
       ids.map((id, i) => [
@@ -535,6 +541,26 @@ function setup({
     nodes,
     row,
     find,
+    windowEvent(type) {
+      sandbox.window.dispatchEvent(new sandbox.Event(type));
+    },
+    renderReply(
+      sessionId,
+      { turn = 2, latest = 2, openState = "open", running = false } = {},
+    ) {
+      const start = cursor;
+      const node = replyEnd({
+        sessionId,
+        turn: { turn },
+        seq: turn * 10,
+        useChat: (select) => select({ timeline: { turnOrder: [1, latest] } }),
+        useSession: (select) => select({ openState, running }),
+      });
+      if (node) node.props.ref.current = {};
+      while (effects.length) effects.shift()();
+      cursor = start;
+      return node;
+    },
     tab(id) {
       find((n) => n.props["data-tab"] === id).props.onClick();
       render();
@@ -885,7 +911,9 @@ test("ellipsis sorting options preserve mode switching and dismiss", () => {
       });
       f.render();
     };
-    assert.ok(f.find((n) => n.type === "summary").children.includes("⋯"));
+    const trigger = f.find((n) => n.type === "summary");
+    assert.equal(trigger.props["aria-label"], "sort");
+    assert.equal(f.nodes(trigger).filter((n) => n.type === "circle").length, 3);
     assert.equal(
       f.find(
         (n) => n.type === "button" && n.props.key === "manual" && !n.props.role,
@@ -912,6 +940,18 @@ test("ellipsis sorting options preserve mode switching and dismiss", () => {
     choose("manual");
     assert.equal(f.saved().mode, "manual");
     assert.deepEqual(f.saved().orders.w, ["a", "b", "new"]);
+    const checkedOptions = () =>
+      f
+        .nodes(f.find((n) => n.props.className === "gp-sort-options"))
+        .filter((n) => n.type === "button" && text(n).endsWith("✓"))
+        .map((n) => n.props.key);
+    assert.deepEqual(checkedOptions(), ["manual", "flat"]);
+    popup.open = true;
+    choose("project");
+    assert.equal(f.saved().view, "project");
+    assert.deepEqual(checkedOptions(), ["manual", "project"]);
+    assert.equal(popup.open, false);
+    assert.equal(selectedFocus, 4);
     let focused = false;
     f.find((n) => n.type === "details").props.onKeyDown({
       key: "Escape",
@@ -2711,7 +2751,7 @@ test("workspace rows keep the in-place actions without workspace navigation", ()
   }
 });
 
-test("the pinned header folds its rows without losing its tools", () => {
+test("workspace tab folds shortcuts without losing search or workspace tools", () => {
   const f = setup({ ids: ["a", "b"], pinned: ["a"] });
   try {
     const pins = () => f.find((n) => n.props.className === "gp-pins");
@@ -2719,32 +2759,817 @@ test("the pinned header folds its rows without losing its tools", () => {
       f.nodes(pins()).some((n) => n.props["data-session"] === "a"),
       true,
     );
-    const pinsHeader = () =>
-      f.find(
-        (n) =>
-          String(n.props.className ?? "").includes("gp-header") &&
-          n.children.some((c) => c?.props?.className === "gp-fold"),
-      );
-    assert.equal(
-      pinsHeader().children.find((c) => c?.props?.className === "gp-fold")
-        .props["aria-expanded"],
-      true,
-    );
-    f.find((n) => n.props.className === "gp-fold").props.onClick();
-    f.render();
+    f.tab("workspaces");
+    assert.equal(f.saved().pinsOpen, false);
     assert.equal(
       f.nodes().some((n) => n.props.className === "gp-pins"),
       false,
     );
+    assert.ok(f.find((n) => n.props.className === "gp-search-open"));
+    assert.ok(addWorkspaceButton(f));
     assert.equal(
-      pinsHeader().children.find((c) => c?.props?.className === "gp-fold")
-        .props["aria-expanded"],
+      f.find((n) => n.props.role === "tabpanel").props["aria-labelledby"],
+      "gp-tab-workspaces",
+    );
+    f.tab("recent");
+    assert.ok(f.find((n) => n.props.className === "gp-group gp-recent"));
+    f.tab("workspaces");
+    f.tab("pins");
+    assert.ok(pins());
+    assert.notEqual(f.saved().pinsOpen, false);
+  } finally {
+    f.dispose();
+  }
+});
+
+const panelIds = (f) =>
+  f
+    .nodes(f.find((n) => n.props.role === "tabpanel"))
+    .filter((n) => n.props.className === "gp-row")
+    .map((n) => n.props["data-session"]);
+
+test("view switches resume each scroll offset, reselecting a tab jumps to its top", () => {
+  const f = setup();
+  try {
+    const box = { scrollTop: 830 };
+    f.find((n) => n.props.className === "gp-scroll").props.ref.current = box;
+    f.tab("activity");
+    assert.equal(box.scrollTop, 0);
+    box.scrollTop = 35;
+    f.tab("workspaces");
+    assert.equal(box.scrollTop, 0);
+    box.scrollTop = 446;
+    f.tab("pins");
+    assert.equal(box.scrollTop, 830);
+    f.publishStatuses([["a", { running: true }]]);
+    assert.equal(box.scrollTop, 830);
+    f.tab("activity");
+    assert.equal(box.scrollTop, 35);
+    f.tab("workspaces");
+    assert.equal(box.scrollTop, 446);
+    f.tab("workspaces");
+    assert.equal(box.scrollTop, 0);
+    f.tab("recent");
+    f.tab("workspaces");
+    assert.equal(box.scrollTop, 0);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("view navigation uses one tab stop, wraps arrows, and leaves modified keys alone", () => {
+  const f = setup();
+  try {
+    const header = () => f.find((n) => n.props.className === "gp-tabs");
+    const tabs = () => f.nodes(header()).filter((n) => n.props.role === "tab");
+    assert.deepEqual(
+      tabs().map((n) => n.props["data-tab"]),
+      ["pins", "recent", "activity", "workspaces"],
+    );
+    const focused = [];
+    const key = (name, extra) => {
+      header().props.onKeyDown(
+        keyEvent(name, {
+          currentTarget: {
+            querySelectorAll: () =>
+              tabs().map((tab) => ({
+                focus: () => focused.push(tab.props.id),
+              })),
+          },
+          ...extra,
+        }),
+      );
+      f.render();
+    };
+    for (const [name, id] of [
+      ["ArrowLeft", "workspaces"],
+      ["ArrowRight", "pins"],
+      ["End", "workspaces"],
+      ["ArrowLeft", "activity"],
+      ["Home", "pins"],
+    ]) {
+      key(name);
+      assert.equal(focused.at(-1), "gp-tab-" + id);
+      assert.deepEqual(
+        tabs()
+          .filter((n) => n.props.tabIndex === 0)
+          .map((n) => n.props["data-tab"]),
+        [id],
+      );
+      assert.equal(
+        f.find((n) => n.props.role === "tabpanel").props["aria-labelledby"],
+        "gp-tab-" + id,
+      );
+    }
+    for (const extra of [
+      { altKey: true },
+      { isComposing: true },
+      { metaKey: true },
+    ])
+      key("ArrowRight", {
+        ...extra,
+        preventDefault: () => assert.fail("intercepted shortcut"),
+      });
+    assert.equal(focused.length, 5);
+  } finally {
+    f.dispose();
+  }
+});
+
+function replyFixture(t, options) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let focused = true,
+    observer;
+  const events = new Map();
+  const document = {
+    querySelector: (selector) => (selector.startsWith("style[") ? {} : null),
+    visibilityState: "visible",
+    hasFocus: () => focused,
+    addEventListener: (type, listener) => events.set(type, listener),
+    removeEventListener: (type) => events.delete(type),
+  };
+  const f = setup({
+    ...options,
+    document,
+    IntersectionObserver: class {
+      constructor(notify) {
+        this.notify = notify;
+      }
+      observe() {
+        observer = this;
+      }
+      disconnect() {
+        observer = null;
+      }
+    },
+  });
+  return {
+    ...f,
+    focus(value) {
+      focused = value;
+      f.windowEvent(value ? "focus" : "blur");
+    },
+    visibility(value) {
+      document.visibilityState = value;
+      events.get("visibilitychange")?.();
+    },
+    intersect(visible) {
+      observer.notify([
+        { isIntersecting: visible, intersectionRatio: Number(visible) },
+      ]);
+    },
+    queuedIntersection() {
+      const old = observer;
+      return () => old.notify([{ isIntersecting: true, intersectionRatio: 1 }]);
+    },
+    tick(ms = 1000) {
+      t.mock.timers.tick(ms);
+      f.render();
+    },
+    view(id) {
+      visit(f, id);
+      f.renderReply(id);
+      this.intersect(true);
+      this.tick();
+    },
+    checkCleanup() {
+      assert.equal(observer, null);
+      assert.equal(events.size, 0);
+    },
+  };
+}
+
+test("activity groups cross-workspace attention once, with wait first and fresh entries first", (t) => {
+  const ids = [
+    "run",
+    "unread",
+    "fail",
+    "wait",
+    "other",
+    "old",
+    "bot",
+    "blank",
+    "idle",
+  ];
+  const f = replyFixture(t, {
+    ids,
+    pinned: ["wait", "fail"],
+    archived: ["old"],
+    locale: "zh",
+  });
+  try {
+    f.list.byId.bot.origin = "subagent";
+    f.list.byId.blank.blank = true;
+    f.list.byId.other.updatedAt = 500;
+    f.list.byId.run.running = true;
+    f.ws.items[0].sessionIds = ids.filter((id) => id !== "other");
+    f.ws.items.push({
+      workspaceId: "away",
+      title: "Away",
+      sessionIds: ["other"],
+    });
+    const waiting = { pendingInteraction: { kind: "question" }, running: true };
+    f.publishStatuses([
+      ["wait", waiting],
+      ["other", waiting],
+      ["old", waiting],
+      ["bot", waiting],
+      ["blank", waiting],
+      ["fail", { completionFailed: true, completionUnread: true }],
+      ["unread", { completionUnread: true }],
+    ]);
+    const before = f.saved();
+    const activity = () => f.find((n) => n.props["data-tab"] === "activity");
+    assert.match(
+      activity().props.title,
+      /2 待处理 · 1 失败 · 1 未读 · 1 运行中/,
+    );
+    f.tab("activity");
+    assert.deepEqual(panelIds(f), ["other", "wait", "fail", "unread", "run"]);
+    assert.equal(f.row("wait").props.draggable, false);
+    assert.deepEqual(
+      f.saved(),
+      before,
+      "temporary tab does not change preferences",
+    );
+    f.external({ ...before, hiddenWorkspaces: ["away", "w"] });
+    assert.deepEqual(
+      panelIds(f),
+      ["wait", "fail"],
+      "explicit pins remain available",
+    );
+    f.publishStatuses([]);
+    assert.deepEqual(
+      panelIds(f),
+      ["wait"],
+      "the pinned run finished while hidden",
+    );
+    f.view("wait");
+    assert.deepEqual(panelIds(f), []);
+    assert.match(
+      text(f.find((n) => n.props.className === "gp-activity")),
+      /暂无/,
+    );
+  } finally {
+    f.dispose();
+  }
+});
+
+test("activity retains a background reply without a host unread flag until the session actually opens", (t) => {
+  const f = replyFixture(t, { ids: ["a", "b", "idle"], pinned: [] });
+  try {
+    visit(f, "a");
+    f.publishStatuses([["b", { running: true }]]);
+    f.tab("activity");
+    assert.deepEqual(panelIds(f), ["b"]);
+    f.publishStatuses([["b", { running: false, completionUnread: false }]]);
+    assert.deepEqual(panelIds(f), ["b"], "finished does not mean seen");
+    assert.ok(
+      f.nodes(f.row("b")).some((n) => n.props.className === "gp-completed"),
+    );
+    f.tab("recent");
+    f.publishStatuses([]);
+    f.tab("activity");
+    assert.deepEqual(panelIds(f), ["b"]);
+    f.nodes(f.row("b"))
+      .find((n) => n.props.className === "gp-title")
+      .props.onClick();
+    f.render();
+    assert.deepEqual(f.openCalls, ["b"]);
+    assert.deepEqual(panelIds(f), ["b"], "an open request may still fail");
+    visit(f, "b");
+    for (const openState of ["loading", "error"]) {
+      assert.equal(f.renderReply("b", { openState }), null);
+      f.tick();
+      assert.deepEqual(panelIds(f), ["b"]);
+    }
+    assert.equal(
+      f.renderReply("b", { turn: 1 }),
+      null,
+      "older answers do not count",
+    );
+    f.renderReply("b");
+    f.intersect(false);
+    f.tick();
+    assert.deepEqual(
+      panelIds(f),
+      ["b"],
+      "reading earlier messages is not enough",
+    );
+    f.intersect(true);
+    f.tick(100);
+    f.intersect(false);
+    f.tick();
+    assert.deepEqual(
+      panelIds(f),
+      ["b"],
+      "don't clear when just scrolling past",
+    );
+    f.intersect(true);
+    f.tick();
+    assert.deepEqual(panelIds(f), []);
+    visit(f, "a");
+    assert.deepEqual(panelIds(f), []);
+    assert.deepEqual(f.markCalls, []);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("activity keeps a finished run when the unread snapshot arrives late or disappears", (t) => {
+  const f = replyFixture(t, { ids: ["a", "b"], pinned: [] });
+  try {
+    visit(f, "a");
+    f.publishStatuses([["b", { running: true }]]);
+    f.publishStatuses([["b", { running: false, completionUnread: true }]]);
+    f.tab("activity");
+    assert.deepEqual(panelIds(f), ["b"], "the host initially shows the reply");
+    f.publishStatuses([]);
+    assert.deepEqual(
+      panelIds(f),
+      ["b"],
+      "a missing status is not a read receipt",
+    );
+    f.publishStatuses([["b", { running: false, completionUnread: false }]]);
+    assert.deepEqual(panelIds(f), ["b"]);
+    f.view("b");
+    assert.deepEqual(panelIds(f), []);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("activity keeps a reply in the selected session while its window is in the background", (t) => {
+  const f = replyFixture(t, { ids: ["a"], pinned: [] });
+  try {
+    f.focus(false);
+    visit(f, "a");
+    f.tab("activity");
+    f.publishStatuses([["a", { running: true }]]);
+    f.publishStatuses([]);
+    f.renderReply("a");
+    f.intersect(true);
+    f.tick();
+    assert.deepEqual(
+      panelIds(f),
+      ["a"],
+      "selected is not necessarily visible to the user",
+    );
+    f.focus(true);
+    f.tick(400);
+    f.visibility("hidden");
+    f.tick();
+    assert.deepEqual(panelIds(f), ["a"]);
+    f.visibility("visible");
+    f.tick(799);
+    assert.deepEqual(panelIds(f), ["a"]);
+    f.tick(1);
+    assert.deepEqual(panelIds(f), []);
+  } finally {
+    f.dispose();
+    f.checkCleanup();
+  }
+});
+
+test("activity retains replies first reported as unread without a running snapshot", (t) => {
+  const f = replyFixture(t, { ids: ["a", "idle"], pinned: [] });
+  try {
+    f.publishStatuses([["a", { completionUnread: true }]]);
+    f.tab("activity");
+    assert.deepEqual(panelIds(f), ["a"]);
+    visit(f, "a");
+    f.publishStatuses([]);
+    f.tick();
+    assert.deepEqual(
+      panelIds(f),
+      ["a"],
+      "the host hid its dot before the answer loaded",
+    );
+    openFind(f);
+    f.renderReply("a");
+    f.intersect(true);
+    f.tick();
+    assert.deepEqual(panelIds(f), ["a"], "search still covers the answer");
+    findDialog(f).props.onCancel({ preventDefault() {} });
+    f.render();
+    f.tick();
+    assert.deepEqual(panelIds(f), []);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("activity ignores the previous visible reply and its late observer callback on a new run", (t) => {
+  const f = replyFixture(t, { ids: ["a", "b"], pinned: [] });
+  try {
+    f.tab("activity");
+    f.view("a");
+    const old = f.queuedIntersection();
+    f.publishStatuses([["a", { running: true }]]);
+    f.publishStatuses([]);
+    f.tick();
+    assert.deepEqual(panelIds(f), ["a"], "the old end is still in view");
+    f.renderReply("a", { turn: 3, latest: 3 });
+    old();
+    f.tick();
+    assert.deepEqual(panelIds(f), ["a"]);
+    f.intersect(true);
+    f.tick(200);
+    visit(f, "b");
+    f.tick();
+    assert.deepEqual(panelIds(f), ["a"], "switching away cancels the timer");
+    visit(f, "a");
+    f.tick();
+    assert.deepEqual(panelIds(f), []);
+  } finally {
+    f.dispose();
+    f.checkCleanup();
+  }
+});
+
+test("activity honors mark-read failures and attaches successful marks to the right run", async () => {
+  const gate = Promise.withResolvers();
+  let attempt = 0;
+  const f = setup({
+    ids: ["a"],
+    mark: async () => {
+      attempt++;
+      if (attempt === 1) throw Error("offline");
+      if (attempt === 2) await gate.promise;
+    },
+  });
+  const finish = () => {
+    f.publishStatuses([["a", { running: true }]]);
+    f.publishStatuses([]);
+  };
+  const mark = () => {
+    openRowMenu(f);
+    return f
+      .find((n) => n.props.role === "menuitem" && n.children[0] === "markRead")
+      .props.onClick();
+  };
+  try {
+    f.tab("activity");
+    finish();
+    await mark();
+    f.render();
+    assert.match(
+      text(f.find((n) => n.props.role === "alert")),
+      /readingFailed/,
+    );
+    assert.deepEqual(panelIds(f), ["a"]);
+    const marking = mark();
+    finish();
+    gate.resolve();
+    await marking;
+    f.render();
+    assert.deepEqual(
+      panelIds(f),
+      ["a"],
+      "an earlier mark cannot remove a later answer",
+    );
+    await mark();
+    f.render();
+    assert.deepEqual(panelIds(f), []);
+    assert.deepEqual(f.markCalls, [
+      ["a", false],
+      ["a", false],
+      ["a", false],
+    ]);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("activity can dismiss only its own reminder when shared marking is unavailable", () => {
+  for (const options of [
+    { readingReady: false },
+    { allowSession: () => false },
+  ]) {
+    const f = setup({ ids: ["a"], ...options });
+    try {
+      f.publishStatuses([["a", { running: true }]]);
+      f.publishStatuses([]);
+      f.tab("activity");
+      openRowMenu(f);
+      f.find(
+        (n) => n.props.role === "menuitem" && n.children[0] === "dismissReply",
+      ).props.onClick();
+      f.render();
+      assert.deepEqual(panelIds(f), []);
+      assert.deepEqual(f.markCalls, []);
+    } finally {
+      f.dispose();
+    }
+  }
+});
+
+test("activity forgets removed, archived, blank, subagent and failed runs but survives a list reload", () => {
+  const ids = ["a", "b", "c", "d", "e", "f"];
+  const f = setup({ ids, pinned: [] });
+  try {
+    f.tab("activity");
+    for (const id of ids) f.list.byId[id].running = true;
+    f.render();
+    for (const id of ids) f.list.byId[id].running = false;
+    f.list.phase = "loading";
+    f.list.ids = [];
+    f.render();
+    f.list.phase = "ready";
+    f.list.ids = ids.slice(1);
+    f.ws.archivedSessionIds = ["b"];
+    f.list.byId.c.blank = true;
+    f.list.byId.d.origin = "subagent";
+    f.publishStatuses([
+      ["e", { completionUnread: true, completionFailed: true }],
+    ]);
+    assert.deepEqual(panelIds(f), ["e", "f"]);
+    f.list.ids = ids;
+    f.ws.archivedSessionIds = [];
+    f.list.byId.c.blank = false;
+    f.list.byId.d.origin = "user";
+    f.publishStatuses([]);
+    assert.deepEqual(panelIds(f), ["f"]);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("activity keeps a high-volume sidebar to one copy of each actionable row", () => {
+  const ids = Array.from({ length: 500 }, (_, i) => `thread-${i}`);
+  const f = setup({ ids, pinned: ids.slice(0, 54) });
+  try {
+    const count = () =>
+      f.nodes().filter((n) => n.props.className === "gp-row").length;
+    const live = [ids[2], ids[48], ids[63], ids[301], ids[485]];
+    f.publishStatuses(live.map((id) => [id, { running: true }]));
+    assert.equal(count(), ids.length + 54);
+    f.tab("activity");
+    assert.deepEqual(panelIds(f), live);
+    assert.equal(count(), live.length);
+    assert.deepEqual(f.openCalls, []);
+    assert.deepEqual(f.searchCalls, []);
+    f.tab("pins");
+    assert.deepEqual(panelIds(f), ids.slice(0, 54));
+  } finally {
+    f.dispose();
+  }
+});
+
+test("activity renders only relevant sessions, and locator opens the home workspace with focus", () => {
+  const f = setup({
+    ids: ["a", "b"],
+    pinned: ["a"],
+    document: {
+      querySelector: (selector) => (selector.startsWith("style[") ? {} : null),
+    },
+  });
+  try {
+    visit(f, "a");
+    f.publishStatuses([["a", { running: true }]]);
+    f.external({ ...f.saved(), fold: { w: true }, hiddenWorkspaces: ["w"] });
+    f.tab("activity");
+    assert.deepEqual(panelIds(f), ["a"]);
+    assert.equal(
+      f.nodes().some((n) => n.props.className === "gp-group"),
       false,
     );
-    assert.ok(
-      f.nodes(pinsHeader()).some((n) => n.props.className === "gp-search-open"),
-      "search stays reachable while folded",
+    let focused = false;
+    f.find((n) => n.props.className === "gp-scroll").props.ref.current = {
+      querySelectorAll(selector) {
+        assert.equal(
+          selector,
+          ".gp-group[data-workspace] .gp-row[data-session]",
+        );
+        return [
+          {
+            getAttribute: () => "a",
+            querySelector: () => ({ focus: () => (focused = true) }),
+          },
+        ];
+      },
+    };
+    f.find((n) => n.props.className === "gp-locate").props.onClick();
+    f.render();
+    assert.equal(focused, true);
+    assert.deepEqual(panelIds(f), ["a", "b"]);
+    assert.equal(
+      f.find((n) => n.props["data-tab"] === "workspaces").props[
+        "aria-selected"
+      ],
+      true,
     );
+  } finally {
+    f.dispose();
+  }
+});
+
+test("activity releases a cancelled edit but keeps the finished reply until viewed", (t) => {
+  const f = replyFixture(t);
+  try {
+    f.publishStatuses([["a", { running: true }]]);
+    f.tab("activity");
+    openRename(f);
+    f.publishStatuses([]);
+    assert.ok(renameInput(f));
+    assert.deepEqual(panelIds(f), ["a"]);
+    renameForm(f).props.onKeyDown(keyEvent("Escape"));
+    f.render();
+    assert.deepEqual(panelIds(f), ["a"]);
+    assert.ok(
+      f.nodes(f.row("a")).some((n) => n.props.className === "gp-completed"),
+    );
+    f.view("a");
+    assert.deepEqual(panelIds(f), []);
+  } finally {
+    f.dispose();
+  }
+});
+
+function visit(f, id) {
+  for (const session of Object.values(f.list.byId))
+    session.retainedBy.mainView = Number(session.id === id);
+  f.render();
+}
+
+test("one click switches between confirmed visits; shortcuts skip hidden and archived sessions", () => {
+  const f = setup({ ids: ["one", "two", "three"], pinned: ["three"] });
+  try {
+    const back = () => f.find((n) => n.props.className === "gp-back");
+    visit(f, "one");
+    assert.equal(back().props.disabled, true);
+    visit(f, "two");
+    visit(f, "three");
+    assert.match(back().props.title, /two/);
+    back().props.onClick();
+    assert.deepEqual(f.openCalls, ["two"]);
+    visit(f, "two");
+    back().props.onClick();
+    assert.deepEqual(f.openCalls, ["two", "three"]);
+    f.ws.archivedSessionIds = ["three"];
+    f.render();
+    assert.match(back().props.title, /one/);
+    openFind(f);
+    assert.deepEqual(
+      findRows(f).map((n) => n.props.key),
+      ["one"],
+    );
+    f.external({ ...f.saved(), hiddenWorkspaces: ["w"] });
+    assert.equal(back().props.disabled, true);
+    assert.deepEqual(findRows(f), []);
+    resultKey(f, "Enter");
+    assert.deepEqual(f.restoreCalls, []);
+    assert.deepEqual(f.openCalls, ["two", "three"]);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("empty search prioritizes visits and preserves its order through live updates, without a host query", () => {
+  const ids = Array.from({ length: 12 }, (_, i) => `s${i}`);
+  const f = setup({ ids, pinned: ["s1", "s8"], archived: ["s2"] });
+  try {
+    const now = Date.now();
+    for (const [i, id] of ids.entries())
+      f.list.byId[id].updatedAt = now - i * 100;
+    f.list.byId.s3.origin = "subagent";
+    visit(f, "s8");
+    visit(f, "s9");
+    visit(f, "s0");
+    f.key({ metaKey: true, key: "f" });
+    const suggestions = () => findRows(f).map((n) => n.props.key);
+    const expected = ["s9", "s8", "s1", "s4", "s5", "s6", "s7", "s10"];
+    assert.deepEqual(suggestions(), expected);
+    assert.equal(activeResult(f), "s9");
+    f.list.byId.s11.updatedAt = now;
+    f.render();
+    assert.deepEqual(suggestions(), expected);
+    resultKey(f, "ArrowDown");
+    assert.equal(activeResult(f), "s8");
+    assert.deepEqual(f.searchCalls, []);
+    typeSearch(f, "s1");
+    typeSearch(f, "");
+    assert.deepEqual(suggestions(), expected);
+    resultKey(f, "Enter");
+    assert.deepEqual(f.openCalls, ["s9"]);
+    assert.deepEqual(f.restoreCalls, []);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("only the edited activity stays in its bucket; new requests and sessions still appear", () => {
+  let started = 0;
+  const f = setup({ ids: ["a", "b"], startSession: () => started++ });
+  try {
+    f.publishStatuses([["a", { running: true }]]);
+    f.tab("activity");
+    openRename(f);
+    const create = () => f.find((n) => n.props.className === "gp-new");
+    assert.equal(create().props.disabled, true);
+    create().props.onClick();
+    assert.equal(started, 0);
+    f.list.ids.push("fresh");
+    f.list.byId.fresh = { id: "fresh", title: "Fresh", updatedAt: 201 };
+    f.publishStatuses([
+      ["b", { pendingInteraction: { kind: "approval" } }],
+      ["fresh", { running: true }],
+    ]);
+    assert.deepEqual(panelIds(f), ["b", "fresh", "a"]);
+    assert.ok(renameInput(f));
+    f.ws.archivedSessionIds = ["a"];
+    f.render();
+    assert.deepEqual(panelIds(f), ["b", "fresh"]);
+    assert.equal(create().props.disabled, false);
+    assert.deepEqual(f.renameCalls, []);
+    assert.deepEqual(f.restoreCalls, []);
+    f.tab("pins");
+    assert.deepEqual(panelIds(f), ["b"]);
+    create().props.onClick();
+    assert.equal(started, 1);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("a removed menu or drag source releases the old order even without blur or dragend", () => {
+  for (const begin of [openRowMenu, start]) {
+    const f = setup({ ids: ["a", "b", "c"], pinned: ["a", "b", "c"] });
+    try {
+      f.external({ ...f.saved(), mode: "recent" });
+      begin(f, "a");
+      f.list.byId.c.updatedAt = 1000;
+      f.render();
+      assert.deepEqual(panelIds(f), ["a", "b", "c"]);
+      f.ws.pinnedSessionIds = ["b", "c"];
+      f.render();
+      assert.deepEqual(panelIds(f), ["c", "b"]);
+      assert.equal(f.row("b").props.draggable, true);
+      assert.equal(
+        f.nodes().some((n) => n.props.role === "menu"),
+        false,
+      );
+    } finally {
+      f.dispose();
+    }
+  }
+});
+
+test("empty quick switch can reset a previous filter without changing archive scope", () => {
+  const f = setup({ ids: ["a"], pinned: [], locale: "zh" });
+  try {
+    f.list.byId.a.updatedAt = Date.now();
+    f.render();
+    openFind(f);
+    assert.match(
+      text(f.find((n) => n.props.className === "gp-find-group")),
+      /最近更新的会话/,
+    );
+    const archive = () =>
+      f
+        .find((n) => n.props.className === "gp-find-archive")
+        .children.find((n) => n?.type === "input");
+    archive().props.onChange({ target: { checked: false } });
+    f.render();
+    f.find(
+      (n) => n.props.className === "gp-find-filter-toggle",
+    ).props.onClick();
+    f.render();
+    f.nodes(f.find((n) => n.props.id === "gp-find-filters"))
+      .find((n) => n.props.type === "checkbox")
+      .props.onChange({ target: { checked: true } });
+    f.render();
+    findDialog(f).props.onCancel({ preventDefault() {} });
+    f.render();
+    openFind(f);
+    const empty = f.find((n) => n.props.className === "gp-find-empty");
+    assert.doesNotMatch(text(empty), /默认包含/);
+    assert.match(text(empty), /重置筛选/);
+    assert.equal(findRows(f).length, 0);
+    f.find((n) => n.props.className === "gp-find-reset").props.onClick();
+    f.render();
+    assert.equal(archive().props.checked, false);
+    assert.equal(findRows(f).length, 1);
+    assert.deepEqual(f.searchCalls, []);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("live ranking stays put while dragging and resumes after cancellation", () => {
+  const ids = ["a", "b", "c"];
+  const f = setup({ ids, pinned: ids });
+  try {
+    f.external({ ...f.saved(), mode: "recent" });
+    start(f, "c");
+    hoverRow(f, "a");
+    f.list.byId.b.updatedAt = 300;
+    f.render();
+    assert.deepEqual(panelIds(f), ids);
+    assert.equal(f.row("a").props["data-drop"], "before");
+    f.row("c").props.onDragEnd();
+    f.render();
+    assert.deepEqual(panelIds(f), ["b", "a", "c"]);
   } finally {
     f.dispose();
   }
@@ -2756,6 +3581,37 @@ test("section spacing stays compact between folded groups", () => {
     const css = f.find((n) => n.type === "style").children.join("");
     assert.match(css, /\.gp-header\{margin:8px 0 4px/);
     assert.match(css, /\.gp-group\{margin-top:8px/);
+  } finally {
+    f.dispose();
+  }
+});
+
+test("transparent navigation sits outside the scrolling rows in every view", () => {
+  const f = setup({ ids: ["a", "b"], pinned: ["a"] });
+  try {
+    const css = f.find((n) => n.type === "style").children.join("");
+    assert.doesNotMatch(css, /--dsw-specific-sidebar-fill/);
+    assert.match(
+      css,
+      /\.gp\{[^}]*display:flex;flex-direction:column[^}]*background:transparent/,
+    );
+    assert.match(css, /\.gp-toolbar\{[^}]*background:transparent/);
+    assert.match(css, /\.gp-scroll\{flex:1 1 auto;min-height:0;overflow:auto/);
+    for (const view of ["pins", "recent", "activity", "workspaces"]) {
+      f.tab(view);
+      const root = f.find((n) => n.props.className === "gp");
+      const toolbar = f.find(
+        (n) => n.props.className === "gp-header gp-toolbar",
+      );
+      const scroll = f.find((n) => n.props.className === "gp-scroll");
+      assert.ok(
+        root.children.includes(toolbar) && root.children.includes(scroll),
+      );
+      assert.ok(root.children.indexOf(toolbar) < root.children.indexOf(scroll));
+      assert.ok(f.nodes(toolbar).some((n) => n.props.role === "tablist"));
+      assert.ok(f.nodes(scroll).some((n) => n.props.role === "tabpanel"));
+      assert.equal(typeof scroll.props.onScroll, "function");
+    }
   } finally {
     f.dispose();
   }
@@ -2773,16 +3629,18 @@ test("pinned rows get their own container and the list uses a compact scale", ()
       css,
       /--gp-selected:color-mix\(in oklab,var\(--gp-ink\) 10%,transparent\)/,
     );
-    assert.match(
-      css,
-      /\.gp-tab\[aria-selected=true\]::after\{[^}]*border-bottom:2px solid/,
-    );
+    assert.match(css, /\.gp-tab\[aria-selected=true\]\{[^}]*font-weight:600/);
+    assert.match(css, /\.gp-project\{[^}]*flex:0 0 var\(--gp-project-width\)/);
     assert.match(css, /@media \(hover:hover\) and \(pointer:fine\)/);
     assert.match(
       css,
       /:is\(:hover,:focus-within\) \.gp-row-actions\{opacity:1;pointer-events:auto/,
     );
-    assert.match(css, /\.gp-locate\{[^}]*width:26px;height:26px/);
+    assert.match(css, /\.gp-locate\{[^}]*width:30px;height:30px/);
+    assert.match(
+      css,
+      /\.gp-tab:not\(\[data-tab=activity\]\) \.gp-count\{display:none\}/,
+    );
     assert.match(css, /@keyframes gp-flash\{/);
     const pins = f.find((n) => n.props.className === "gp-pins");
     assert.ok(
@@ -3146,6 +4004,26 @@ test("bulk archive confirms once and never stops activity, even when Host refuse
     assert.match(text(report), /activitySchedule/);
     assert.match(text(report), /activityTurn/);
     assert.ok(!f.nodes().some((n) => n.props.className === "gp-confirm-go"));
+  } finally {
+    f.dispose();
+  }
+});
+test("compact project labels retain the full custom name, workspace and tint", () => {
+  const f = setup();
+  try {
+    const name = "跨工作区会话导航";
+    f.external({
+      ...f.saved(),
+      projects: { w: name },
+      colors: { [name]: "#567891" },
+    });
+    const tag = () =>
+      f.nodes(f.row("a")).find((n) => n.props.className === "gp-project");
+    assert.equal(text(tag()), name);
+    assert.equal(tag().props.title, `${name} · Workspace`);
+    assert.equal(tag().props.style["--gp-tint"], "#567891");
+    f.external({ ...f.saved(), projects: { w: "Workspace" } });
+    assert.equal(tag().props.title, "Workspace");
   } finally {
     f.dispose();
   }

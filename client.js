@@ -156,10 +156,12 @@ window.__ModuleLoader__.load({
       return result;
     }
     function recent(ids, byId) {
+      return byTime(ids, (id) => byId[id]?.updatedAt);
+    }
+    function byTime(ids, timestamp) {
       return [...ids].sort(
         (a, b) =>
-          (byId[b]?.updatedAt ?? 0) - (byId[a]?.updatedAt ?? 0) ||
-          a.localeCompare(b),
+          (timestamp(b) ?? 0) - (timestamp(a) ?? 0) || a.localeCompare(b),
       );
     }
     function dayKey(timestamp) {
@@ -733,6 +735,18 @@ window.__ModuleLoader__.load({
       waiting: "Waiting for input",
       failed: "Failed",
       pins: "Pinned",
+      pinsTab: "Pins",
+      recentTab: "Recent",
+      activity: "Activity",
+      activityEmpty: "Nothing waiting, failed, unread or running.",
+      activitySummary:
+        "{waiting} waiting · {failed} failed · {completed} unread · {running} running",
+      switchBack: "Previous conversation",
+      visited: "Recently opened in this window",
+      quickRecent: "Recently updated conversations",
+      clearQuickFilters: "Reset filters",
+      editGone: "The conversation left this list. Rename canceled.",
+      sidebarViews: "Conversation views",
       workspaces: "Workspaces",
       collapseAll: "Collapse all",
       expandAll: "Expand all",
@@ -753,14 +767,13 @@ window.__ModuleLoader__.load({
       findMoreNone: "No older history is left to load.",
       findFailed: "Could not load older messages",
       findHint: "Enter next · Shift+Enter previous · Esc close",
-      searchEntry: "Search titles and messages",
+      searchEntry: "Search",
       searchPlaceholder: "Search titles, messages or session IDs",
       searching: "Searching session history…",
       noMatches: "No matching sessions",
       noMatchesHint: "Try fewer words or check the Archived switch.",
       searchEmptyTitle: "Find a conversation",
-      searchEmptyHint:
-        "Search session titles and message text. Archived chats are included by default.",
+      searchEmptyHint: "Type to search session titles and messages.",
       searchResults: "{n} conversations",
       searchScopeNote: "ID prefix: 6+ characters",
       clearSearch: "Clear search",
@@ -806,6 +819,7 @@ window.__ModuleLoader__.load({
       fork: "Fork session",
       markRead: "Mark as read",
       markUnread: "Mark as unread",
+      dismissReply: "Dismiss in this window",
       copySessionId: "Copy Session ID",
       sessionIdCopied: "Session ID copied",
       sessionIdCopyFailed: "Copy failed. Try again.",
@@ -815,7 +829,7 @@ window.__ModuleLoader__.load({
       forkFailed: "Could not fork the session. Try again.",
       navigateWorkspace: "Go to workspace",
       more: "Actions",
-      sort: "Sort conversations",
+      sort: "Sort, view, and settings",
       untitled: "Untitled",
       ungrouped: "Ungrouped",
       archived: "Show archived",
@@ -888,6 +902,18 @@ window.__ModuleLoader__.load({
       waiting: "等待处理",
       failed: "执行失败",
       pins: "全局置顶",
+      pinsTab: "置顶",
+      recentTab: "最近",
+      activity: "动态",
+      activityEmpty: "暂无待处理、失败、未读或运行中的会话",
+      activitySummary:
+        "{waiting} 待处理 · {failed} 失败 · {completed} 未读 · {running} 运行中",
+      switchBack: "返回上一个会话",
+      visited: "本窗口最近打开",
+      quickRecent: "最近更新的会话",
+      clearQuickFilters: "重置筛选",
+      editGone: "会话已不在此列表，已取消改名。",
+      sidebarViews: "会话视图",
       workspaces: "工作区",
       collapseAll: "全部收起",
       expandAll: "全部展开",
@@ -908,13 +934,13 @@ window.__ModuleLoader__.load({
       findMoreNone: "没有更早的历史可以加载了。",
       findFailed: "加载更早的消息失败",
       findHint: "Enter 下一处 · Shift+Enter 上一处 · Esc 关闭",
-      searchEntry: "搜索标题和消息",
+      searchEntry: "搜索",
       searchPlaceholder: "搜索标题、消息或会话 ID",
       searching: "正在搜索会话历史…",
       noMatches: "无匹配会话",
       noMatchesHint: "试试减少关键词，或检查“含归档”开关。",
       searchEmptyTitle: "找一段会话",
-      searchEmptyHint: "搜索会话标题和消息正文；默认包含已归档会话。",
+      searchEmptyHint: "输入关键词，搜索会话标题和消息正文。",
       searchResults: "{n} 个会话",
       searchScopeNote: "会话 ID 前缀至少 6 位",
       clearSearch: "清空搜索",
@@ -960,6 +986,7 @@ window.__ModuleLoader__.load({
       fork: "分叉会话",
       markRead: "标为已读",
       markUnread: "标为未读",
+      dismissReply: "清除本窗口的提醒",
       copySessionId: "复制 Session ID",
       sessionIdCopied: "Session ID 已复制",
       sessionIdCopyFailed: "复制失败，请重试",
@@ -968,7 +995,7 @@ window.__ModuleLoader__.load({
       forkFailed: "无法分叉会话，请重试",
       navigateWorkspace: "导航到对应工作区",
       more: "操作",
-      sort: "会话排序",
+      sort: "排序、视图与设置",
       untitled: "未命名",
       ungrouped: "未分组",
       archived: "显示归档",
@@ -1004,8 +1031,12 @@ window.__ModuleLoader__.load({
       invalidOrder: "保存的排序数据无效",
       orderChanged: "操作期间排序已变化。置顶状态已保存，请重新拖拽排序。",
     };
-    const css = `.gp{min-height:0;overflow:auto;padding:4px 8px 12px;font:inherit;color:var(--dsw-alias-label-primary);flex:1;container-type:inline-size;scrollbar-gutter:stable;background:transparent;color-scheme:inherit;
+    // Desktop can show window material behind the sidebar. A second coat of
+    // the sidebar fill is not the same color. Keep navigation out of the list
+    // scroller so it needs neither a painted backdrop nor a sticky offset.
+    const css = `.gp{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0;overflow:auto;padding:4px 4px 0;font:inherit;color:var(--gp-ink);container-type:inline-size;background:transparent;color-scheme:inherit;
 --gp-ink:var(--dsw-alias-label-primary,CanvasText);
+--gp-project-width:clamp(36px,19%,52px);
 --gp-muted:color-mix(in oklab,var(--gp-ink) 72%,transparent);
 --gp-line:color-mix(in oklab,var(--gp-ink) 12%,transparent);
 --gp-line-strong:color-mix(in oklab,var(--gp-ink) 20%,transparent);
@@ -1014,15 +1045,18 @@ window.__ModuleLoader__.load({
 --gp-selected:color-mix(in oklab,var(--gp-ink) 10%,transparent);
 --gp-accent:var(--dsw-alias-brand-primary,Highlight)}
 .gp{font-size:13px}
+.gp-scroll{flex:1 1 auto;min-height:0;overflow:auto;scrollbar-gutter:stable;scroll-padding-block:4px 8px;padding:4px 4px 12px;isolation:isolate}
+.gp>:is(.gp-error,.gp-note,.gp-menu,.gp-bulk){flex:none;margin-inline:4px}
 .gp :where(button,input,select){font:inherit;color:inherit;box-sizing:border-box}
 .gp :where(button){cursor:pointer;background:transparent;border:0;border-radius:8px;padding:6px}
-.gp :where(button):hover,.gp-row:hover{background:var(--gp-hover)}
+.gp :where(button:enabled):hover,.gp-row:hover{background:var(--gp-hover)}
 .gp .gp-title:hover{background:transparent}
 .gp :where(button,input,select):focus-visible{outline:2px solid var(--gp-accent);outline-offset:1px}
 .gp :where(input,select){max-width:100%;background:var(--dsw-alias-bg-base);border:1px solid var(--gp-line);border-radius:7px;padding:5px 7px}
 .gp-header{margin:8px 0 4px;display:flex;align-items:center;gap:4px;background:transparent;border:0;padding:0 4px}
 .gp-header strong{flex:1;min-width:0;font-size:12px;font-weight:600;color:var(--gp-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.gp-section{margin-top:16px;padding:12px 8px 0;border-top:1px solid var(--gp-line)}
+.gp-section{margin-top:2px;padding:0 4px}
+.gp-below-shortcuts .gp-section{margin-top:12px;padding-top:8px;border-top:1px solid var(--gp-line)}
 .gp-group .gp-header strong{color:var(--gp-ink)}
 .gp-workspace-toggle{display:flex;align-items:center;gap:6px;flex:1;min-width:0;min-height:30px;padding:3px 6px 3px 2px;text-align:left}
 .gp-chevron{flex:none;width:16px;text-align:center;color:var(--gp-muted);font-size:15px;line-height:1}
@@ -1031,55 +1065,47 @@ window.__ModuleLoader__.load({
 .gp-group+.gp-group,.gp-pins+.gp-group{margin-top:14px}
 .gp-pins{display:flex;flex-direction:column;gap:1px}
 .gp-group{margin-top:8px;padding-top:0}
-.gp-recent{margin-top:8px}
-.gp-actions-row{justify-content:space-between;flex-wrap:wrap;padding:0}
-.gp-header.gp-actions-row{margin:0 0 4px}
-.gp-action{display:inline-flex;align-items:center;gap:6px;min-height:30px;padding:0 8px;font-size:12px;white-space:nowrap;color:var(--gp-muted)}
-.gp-action:hover{color:var(--gp-ink)}
-.gp-action-primary{font-size:13px;font-weight:600;color:var(--gp-ink)}
-.gp-toolbar{flex-wrap:wrap;gap:6px 2px;padding:0 0 2px;margin:0 0 5px}
-.gp-toolbar strong{font-size:12px}
-.gp-tabs{display:flex;flex:1;gap:2px;min-width:0;overflow-x:auto;scrollbar-width:none}
+.gp-recent{margin-top:0}
+.gp-toolbar{flex:none;z-index:1;flex-wrap:wrap;gap:4px 2px;padding:0;margin:0 4px;background:transparent}
+.gp-tabs{display:flex;flex:1 0 100%;align-items:center;min-width:0;overflow-x:auto;scrollbar-width:none}
 .gp-tabs::-webkit-scrollbar{display:none}
-.gp-tab{position:relative;flex:none;display:inline-flex;align-items:center;gap:6px;padding:6px 7px 8px;border-radius:5px;font-size:12px;white-space:nowrap;color:var(--gp-muted)}
+.gp-tab{position:relative;flex:1 0 auto;justify-content:center;display:inline-flex;align-items:center;gap:4px;min-height:30px;padding:4px 3px 6px;border-radius:6px;font-size:12px;white-space:nowrap;color:var(--gp-muted)}
 .gp-tab[aria-selected=true]{color:var(--gp-ink);font-weight:600}
-.gp-tab[aria-selected=true]::after{content:"";position:absolute;inset:auto 7px 0;border-bottom:2px solid var(--gp-accent);border-radius:2px}
-.gp-tab:hover{color:var(--dsw-alias-label-primary)}
-.gp-tab:focus-visible{outline-offset:-2px}
-.gp-tab .gp-count{flex:none}
+.gp-tab[aria-selected=true]::after{content:"";position:absolute;inset:auto 0 0;margin-inline:auto;inline-size:18px;border-bottom:2px solid currentColor;border-radius:2px}
+.gp .gp-tab:focus-visible{outline-offset:-2px}
+.gp-tab .gp-count{flex:none;line-height:16px}
+.gp-tab[data-tab=activity] .gp-count{min-width:16px;border-radius:8px;background:var(--gp-hover);padding-inline:3px;box-sizing:border-box;font-weight:600}
+.gp-tab[data-waiting=true] .gp-count{background:color-mix(in oklab,var(--dsw-alias-state-warn-primary) 22%,transparent);color:var(--gp-ink)}
 .gp-count{font-size:11px;font-weight:500;color:var(--gp-muted);font-variant-numeric:tabular-nums}
-.gp-search-open{display:flex;align-items:center;gap:8px;order:-1;flex:1 1 100%;width:100%;height:32px;padding:0 10px;border:1px solid var(--gp-line);border-radius:9px;background:var(--gp-well);color:var(--gp-muted);text-align:left}
-.gp-search-open:hover{border-color:var(--gp-line-strong);background:var(--gp-hover);color:var(--dsw-alias-label-primary)}
-.gp-search-open:disabled{opacity:.5;cursor:default}
+.gp-search-open{display:flex;align-items:center;gap:6px;flex:1 1 0;min-width:26px;height:30px;padding:0 8px;border-radius:8px;background:var(--gp-well);color:var(--gp-muted);text-align:start}
+.gp-search-open:hover:enabled{background:var(--gp-selected)}
 .gp-search-open svg{flex:none}
 .gp-search-label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
-.gp-kbd{flex:none;font:inherit;font-size:11px;color:var(--gp-muted)}
-.gp-fold{display:inline-flex;align-items:center;justify-content:center;width:20px;height:22px;padding:0;border-radius:6px;font-size:11px;line-height:1;color:var(--gp-muted)}
-.gp-fold:hover{background:var(--gp-hover);color:var(--dsw-alias-label-primary)}
-.gp-locate{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;color:var(--gp-muted)}
-.gp-locate:hover{color:var(--dsw-alias-label-primary);background:var(--gp-hover)}
-.gp-locate:disabled{opacity:.4;cursor:default}
+.gp-kbd{flex:none;font:inherit;font-size:11px}
+.gp-back,.gp-new,.gp-action,.gp-locate{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;padding:0;color:var(--gp-muted)}
+.gp-action{font-size:18px;line-height:1}
+.gp-toolbar button:hover:enabled,.gp-action:hover:enabled{color:var(--gp-ink)}
+.gp-toolbar button:disabled{opacity:.45;cursor:default}
 .gp-sort{position:relative}
-.gp-sort summary{list-style:none;cursor:pointer;border-radius:7px;padding:3px 7px;font-size:18px;line-height:1;color:var(--gp-muted)}
+.gp-sort summary{display:grid;place-items:center;width:30px;height:30px;list-style:none;cursor:pointer;border-radius:7px;color:var(--gp-muted)}
 .gp-sort summary::-webkit-details-marker{display:none}
-.gp-sort summary:hover{background:var(--gp-hover);color:var(--dsw-alias-label-primary)}
+.gp-sort summary:hover,.gp-sort[open] summary{background:var(--gp-hover);color:var(--gp-ink)}
 .gp-sort summary:focus-visible{outline:2px solid var(--gp-accent)}
-.gp-sort-options{position:absolute;right:0;top:100%;z-index:10;min-width:160px;padding:5px;background:var(--dsw-alias-bg-overlay);backdrop-filter:blur(18px) saturate(1.5);-webkit-backdrop-filter:blur(18px) saturate(1.5);border:1px solid var(--dsw-alias-border-l2);border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,.35)}
+.gp-sort-options{position:absolute;right:0;top:100%;z-index:10;min-width:160px;max-height:var(--gp-room,50vh);overflow:auto;padding:5px;background:var(--dsw-alias-bg-overlay);backdrop-filter:blur(18px) saturate(1.5);-webkit-backdrop-filter:blur(18px) saturate(1.5);border:1px solid var(--dsw-alias-border-l2);border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,.35)}
 .gp-sort-options button{display:flex;justify-content:space-between;gap:20px;width:100%;text-align:left;padding:9px}
 .gp-sort-options span{width:1em}
-.gp-row{display:flex;align-items:center;min-height:32px;border-radius:8px;gap:2px;padding:0 4px 0 6px;position:relative}
+.gp-row{display:flex;align-items:center;min-height:32px;border-radius:8px;gap:2px;padding:0 2px 0 5px;position:relative}
 .gp-row[data-selected=true]{background:var(--gp-selected)}
 .gp-row[data-selected=true] .gp-title{font-weight:600}
-.gp-row[data-selected=true] .gp-title::before{content:"";position:absolute;left:0;top:25%;height:50%;border-left:3px solid var(--gp-accent);border-radius:3px}
 .gp-row[draggable=true]{cursor:grab}
-.gp-title{flex:1;text-align:left;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:4px 2px;border-radius:6px;font-size:12.5px}
-.gp-project{flex:none;max-width:min(6em,25%);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 5px;margin-right:3px;font-size:11px;line-height:1.35;border-radius:5px;background:color-mix(in oklab,var(--gp-tint) 15%,transparent);color:color-mix(in oklab,var(--gp-ink) 78%,var(--gp-tint))}
+.gp-title{flex:1;text-align:start;min-width:0;min-height:28px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:4px 0 4px 2px;border-radius:6px;font-size:12.5px}
+.gp-project{flex:0 0 var(--gp-project-width);box-sizing:border-box;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:center;padding:0 1px;margin-inline-end:2px;font-size:10.5px;font-weight:500;line-height:18px;border-radius:5px;background:color-mix(in oklab,var(--gp-tint) 12%,transparent);color:color-mix(in oklab,var(--gp-ink) 69%,var(--gp-tint))}
 .gp-row[data-checked=true]{background:var(--gp-selected);outline:1px solid var(--gp-line-strong);outline-offset:-1px}
 .gp-row input[type=checkbox]{width:14px;margin:0 3px;accent-color:var(--gp-accent)}
 .gp-preview{position:fixed;inset:auto;margin:0;box-sizing:border-box;pointer-events:none;width:min(340px,95vw);max-height:min(260px,80vh);overflow:hidden;padding:14px;border:1px solid var(--gp-line);border-radius:12px;background:var(--dsw-alias-bg-overlay);color:var(--gp-ink);box-shadow:0 6px 26px #0002;overflow-wrap:anywhere;line-height:1.5;font-size:13px}
 .gp-preview small{display:block;color:var(--gp-muted)}
 .gp-preview p{margin:7px 0 0;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
-.gp-bulk{position:sticky;top:0;z-index:15;padding:6px;display:flex;align-items:center;gap:3px;flex-wrap:wrap;background:var(--dsw-alias-bg-overlay);border:1px solid var(--gp-line);border-radius:9px;font-size:12px}
+.gp-bulk{padding-block:4px;display:flex;align-items:center;gap:3px;flex-wrap:wrap;border-bottom:1px solid var(--gp-line);font-size:12px}
 .gp-bulk select{width:auto;max-width:100%}
 .gp-settings{width:min(520px,90vw);max-height:80vh;padding:16px;overflow:auto;background:var(--dsw-alias-bg-overlay);color:var(--gp-ink);border:1px solid var(--gp-line);border-radius:14px;box-shadow:0 12px 48px #0003;font-size:13px}
 .gp-settings::backdrop{background:#0004}
@@ -1088,12 +1114,12 @@ window.__ModuleLoader__.load({
 .gp-settings :is(strong,span){flex:1;min-width:6em;overflow-wrap:anywhere}
 .gp-settings input{width:auto;max-width:10em}.gp-settings input[type=color]{width:30px;padding:2px}
 .gp-settings button{border:1px solid var(--gp-line)}
-.gp-bucket{display:flex;gap:6px;font-size:12px;text-align:left;color:var(--gp-muted);width:100%}
+.gp-bucket{display:flex;align-items:center;gap:6px;font-size:12px;font-weight:500;text-align:start;color:var(--gp-muted);width:100%}
 .gp-actions{display:flex;align-items:center;justify-content:flex-end;flex:none;min-width:48px}
 .gp-row-actions{display:inline-flex;align-items:center}
 @media (hover:hover) and (pointer:fine){
 .gp-row .gp-actions{min-width:0;width:0;overflow:hidden}
-.gp-row[data-running=true] .gp-actions{width:22px}
+.gp-row[data-running=true] .gp-actions{width:18px}
 .gp-row:is(:hover,:focus-within) .gp-actions{width:48px;overflow:visible}
 .gp-row .gp-row-actions{opacity:0;pointer-events:none}
 .gp-row:is(:hover,:focus-within) .gp-row-actions{opacity:1;pointer-events:auto}
@@ -1111,13 +1137,13 @@ window.__ModuleLoader__.load({
 @keyframes gp-spin-frame{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){.gp-spin svg{animation:none}}
 .gp-completed{width:6px;height:6px;flex:none;border-radius:50%;margin:0 5px;background:var(--dsw-alias-state-success-primary)}
-.gp-state{display:inline-grid;place-items:center;width:14px;height:14px;flex:none;margin:0 3px;border-radius:50%;font:600 11px/1 system-ui;background:color-mix(in oklab,var(--state-color) 18%,transparent);color:color-mix(in oklab,var(--gp-ink) 62%,var(--state-color));--state-color:#cd9329}
-.gp-state[data-failure=true]{--state-color:#d15057}
+.gp-state{display:inline-grid;place-items:center;width:14px;height:14px;flex:none;margin:0 1px;border-radius:50%;font:600 11px/1 system-ui;background:color-mix(in oklab,var(--state-color) 18%,transparent);color:color-mix(in oklab,var(--gp-ink) 70%,var(--state-color));--state-color:var(--dsw-alias-state-warn-primary)}
+.gp-state[data-failure=true]{--state-color:var(--dsw-alias-state-error-primary)}
 .gp-rename{display:flex;align-items:center;flex:1;min-width:0;gap:2px}
 .gp-rename input{min-width:0;width:100%;flex:1}
 .gp-menu{padding:4px;border:1px solid var(--gp-line);border-radius:10px;display:flex;flex-wrap:wrap}
 .gp-note{font-size:12px;color:var(--dsw-alias-label-secondary);padding:8px}
-.gp-empty{padding:16px 12px;border:1px dashed var(--gp-line-strong);border-radius:10px;text-align:center;font-size:12px;line-height:1.5;color:var(--gp-muted)}
+.gp-empty{padding:16px 12px;text-align:center;font-size:12px;line-height:1.5;color:var(--gp-muted)}
 .gp-archive-toggle{display:flex;align-items:center;gap:7px;padding:8px 6px 2px;font-size:11px;color:var(--gp-muted);cursor:pointer;user-select:none}
 .gp-archive-toggle input{width:auto;margin:0;padding:0;accent-color:var(--gp-accent)}
 .gp-error{padding:8px;overflow-wrap:anywhere;border:1px solid currentColor}
@@ -1189,12 +1215,14 @@ window.__ModuleLoader__.load({
 .gp-find-filters-foot{grid-column:1/-1;display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--dsw-alias-label-secondary)}
 .gp-find-check{display:inline-flex;align-items:center;gap:5px;cursor:pointer;user-select:none}
 .gp-find-check input{width:auto;margin:0;padding:0;accent-color:var(--gp-accent);cursor:pointer}
-.gp-find-reset{margin-left:auto;padding:2px 9px;border:1px solid var(--gp-line);border-radius:999px;font-size:12px;color:var(--dsw-alias-label-secondary)}
+.gp-find-reset{margin-left:auto;min-height:26px;padding:2px 9px;border:1px solid var(--gp-line);border-radius:999px;font-size:12px;color:var(--dsw-alias-label-secondary)}
+.gp-find-empty .gp-find-reset{margin:6px 0 0;color:var(--gp-ink)}
 .gp-find-reset:hover:enabled{border-color:var(--gp-line-strong);color:var(--dsw-alias-label-primary)}
 .gp-find-reset:disabled{opacity:.45;cursor:default}
 .gp-find-orig{color:var(--gp-muted);font-size:12px;font-weight:400}
 .gp-find-item{position:relative;display:block}
 .gp-find-item .gp-find-row{padding-right:88px}
+.gp-find-item[data-quick=true] .gp-find-row{padding-right:11px}
 .gp-find-context-open{position:absolute;top:8px;right:8px;z-index:1;height:22px;padding:0 9px;border:1px solid var(--gp-line);border-radius:999px;background:var(--dsw-alias-bg-base);font-size:11px;line-height:1;color:var(--dsw-alias-label-secondary);white-space:nowrap}
 .gp-find-context-open:hover{border-color:var(--gp-line-strong);color:var(--dsw-alias-label-primary)}
 .gp-find-context{display:flex;flex-direction:column;flex:none;min-height:0;max-height:46%;margin:0 8px 8px;border:1px solid var(--gp-line-strong);border-radius:12px;background:var(--dsw-alias-bg-base);overflow:hidden}
@@ -1216,12 +1244,112 @@ window.__ModuleLoader__.load({
 .gp-find-context-foot button:disabled{opacity:.45;cursor:default}
 .gp-find-context-pos{font-variant-numeric:tabular-nums}
 .gp-find-context-note{flex-basis:100%;font-size:10.5px;line-height:1.4;color:var(--gp-muted);opacity:.9}
-@container (max-width:270px){.gp-kbd,.gp-tab .gp-count{display:none}.gp-tab{padding-inline:4px}.gp-action{padding-inline:4px}}
-@container (max-width:230px){.gp-tabs{overflow-x:auto}.gp-tab{padding:6px 4px}.gp-header strong{letter-spacing:0}}
+@container (max-width:320px){.gp-tab:not([data-tab=activity]) .gp-count{display:none}}
+@container (max-width:248px){.gp-kbd{display:none}.gp-tab{padding-inline:2px}}
+@container (max-width:236px){.gp-tab{font-size:11px;gap:2px;padding-inline:1px}.gp-search-open{padding-inline:4px}}
+@container (max-width:212px){.gp-search-label{display:none}.gp-search-open{justify-content:center}.gp-tabs{flex-wrap:wrap}.gp-tab{flex:1 0 50%;min-height:26px}.gp-toolbar{row-gap:2px}}
 [data-chat-node-key][data-gp-find-target=true]{animation:gp-find-message-flash 2.6s ease-out;border-radius:10px}
 @keyframes gp-find-message-flash{0%,55%{background:rgba(59,130,246,.22)}100%{background:transparent}}
 ::highlight(gp-find-hit){background-color:rgba(250,204,21,.42);color:inherit}
 @media (prefers-reduced-motion:reduce){[data-chat-node-key][data-gp-find-target=true]{animation:none;outline:2px solid rgba(59,130,246,.8);outline-offset:-2px}}`;
+    // The Host may hide completionUnread as soon as a Session opens, even
+    // when the reader is still looking at older messages. Observe only our
+    // own marker at the latest closed Turn, not another plugin's DOM.
+    const replyEnds = new Set(),
+      replyListeners = new Set();
+    function ReplyEnd({ sessionId, turn, seq, useChat, useSession }) {
+      const latest = useChat(
+        (chat) => chat.timeline?.turnOrder.at(-1) === turn.turn,
+      );
+      const open = useSession((s) => s.openState === "open" && !s.running);
+      const marker = React.useRef(null);
+      React.useEffect(() => {
+        if (!latest || !open || !marker.current) return;
+        const reply = { sessionId, seq, visible: false };
+        replyEnds.add(reply);
+        function show(visible) {
+          if (visible === reply.visible) return;
+          reply.visible = visible;
+          for (const notify of replyListeners) notify(sessionId);
+        }
+        const observer = new IntersectionObserver(
+          (entries) => {
+            if (!replyEnds.has(reply)) return;
+            const entry = entries.at(-1);
+            show(entry.isIntersecting && entry.intersectionRatio >= 1);
+          },
+          { threshold: 1 },
+        );
+        observer.observe(marker.current);
+        return () => {
+          observer.disconnect();
+          replyEnds.delete(reply);
+          show(false);
+        };
+      }, [latest, open, sessionId, seq]);
+      return latest && open && typeof IntersectionObserver === "function"
+        ? h("span", {
+            ref: marker,
+            "aria-hidden": true,
+            style: {
+              position: "absolute",
+              width: 1,
+              height: 1,
+              pointerEvents: "none",
+            },
+          })
+        : null;
+    }
+    function watchReply(id, after, seen) {
+      let timer;
+      const visible = () =>
+        document.visibilityState === "visible" &&
+        document.hasFocus() &&
+        Array.from(replyEnds).some(
+          (reply) =>
+            reply.sessionId === id && reply.seq > after && reply.visible,
+        );
+      function check() {
+        clearTimeout(timer);
+        // Scrolling past the end or immediately switching away isn't a visit.
+        if (visible())
+          timer = setTimeout(() => {
+            if (visible()) seen();
+          }, 800);
+      }
+      const changed = (sessionId) => {
+        if (id === sessionId) check();
+      };
+      replyListeners.add(changed);
+      document.addEventListener("visibilitychange", check);
+      window.addEventListener("focus", check);
+      window.addEventListener("blur", check);
+      check();
+      return () => {
+        clearTimeout(timer);
+        replyListeners.delete(changed);
+        document.removeEventListener("visibilitychange", check);
+        window.removeEventListener("focus", check);
+        window.removeEventListener("blur", check);
+      };
+    }
+    // One record per live or not-yet-viewed conversation, never a transcript.
+    function trackReply(id, previous, running, status) {
+      if (running) {
+        if (previous?.running) return previous;
+        // The previous tail can still be mounted when a new run starts.
+        let after = -1;
+        for (const end of replyEnds)
+          if (end.sessionId === id) after = Math.max(after, end.seq);
+        return { running: true, after };
+      }
+      if (status?.completionFailed) return;
+      if (previous?.running) return { after: previous.after };
+      if (previous && !previous.seen) return previous;
+      // A short run may finish between snapshots. Don't re-arm an already
+      // viewed reply while the Host still publishes the same unread flag.
+      if (status?.completionUnread) return previous ?? { after: -1 };
+    }
     function Browser(p) {
       const canPickDirectory =
         p.useRemoteAccess?.("directoryPicker/pick") ?? false;
@@ -1240,6 +1368,13 @@ window.__ModuleLoader__.load({
         }
       });
       const { fold = {}, showArchived = false, pinsOpen = true } = prefs;
+      // Activity is a temporary lens, not a new value in the shared settings.
+      const [activityOpen, setActivityOpen] = React.useState(false);
+      const view = activityOpen
+        ? "activity"
+        : pinsOpen
+          ? prefs.tab
+          : "workspaces";
       const [editor, setEditor] = React.useState(null);
       const [rename, setRename] = React.useState(null);
       const actionOrigin = React.useRef(null);
@@ -1283,7 +1418,13 @@ window.__ModuleLoader__.load({
         restorePending = React.useRef(null),
         restoring = React.useRef(new Map()),
         scrollBox = React.useRef(null),
+        viewScroll = React.useRef({}),
         foldAnchor = React.useRef(null);
+      // Restore after the new rows mount, before an explicit locate takes priority.
+      React.useEffect(() => {
+        if (scrollBox.current)
+          scrollBox.current.scrollTop = viewScroll.current[view] ?? 0;
+      }, [view]);
       // Collapsing removes rows, so keep the clicked header at the same
       // viewport position instead of letting the scroll container jump.
       function scrollable(node) {
@@ -1370,7 +1511,7 @@ window.__ModuleLoader__.load({
         if (!reveal || typeof document === "undefined") return;
         const nodes =
           scrollBox.current?.querySelectorAll(
-            ".gp-group:not(.gp-recent) .gp-row[data-session]",
+            ".gp-group[data-workspace] .gp-row[data-session]",
           ) ?? [];
         const node = Array.prototype.find.call(
           nodes,
@@ -1378,6 +1519,7 @@ window.__ModuleLoader__.load({
         );
         if (!node) return;
         node.scrollIntoView?.({ block: "center" });
+        node.querySelector?.(".gp-title")?.focus?.({ preventScroll: true });
         setFlash(reveal.id);
         setReveal(null);
       }, [reveal, fold, showArchived]);
@@ -1425,8 +1567,7 @@ window.__ModuleLoader__.load({
               : next,
         });
       }
-      const setShowArchived = (showArchived) => update({ showArchived }),
-        setPinsOpen = (pinsOpen) => update({ pinsOpen });
+      const setShowArchived = (showArchived) => update({ showArchived });
       const disk = React.useRef({
         revision: null,
         pending: null,
@@ -1777,6 +1918,20 @@ window.__ModuleLoader__.load({
         byId[id] &&
         byId[id].origin !== "subagent" &&
         (!byId[id].blank || id === active);
+      // Follow the host's confirmed main view, including navigation outside the
+      // plugin. Do not retain messages, titles or a cross-window browsing log.
+      const visits = React.useRef([]);
+      const currentVisit = active && shortcutEligible(active) ? active : null;
+      React.useEffect(() => {
+        if (!currentVisit) return;
+        visits.current = [
+          currentVisit,
+          ...visits.current.filter((id) => id !== currentVisit),
+        ].slice(0, 9);
+      }, [currentVisit]);
+      const previous = visits.current
+        .filter((id) => id !== active && shortcutEligible(id))
+        .slice(0, 8);
       const originalTitle = (id) =>
         byId[id]?.title ||
         byId[id]?.displayTitle ||
@@ -1847,6 +2002,36 @@ window.__ModuleLoader__.load({
             )
           : "";
       }
+      // Follow runs and unread completions in this window. Never infer a reply from
+      // idle history, title changes or updatedAt. The object identifies a
+      // particular completion so a late mark-read cannot dismiss a new one.
+      const tracked = React.useRef(new Map());
+      const [, refreshActivity] = React.useState(0);
+      const ready = !list.phase || list.phase === "ready";
+      const runs = ready ? new Map() : tracked.current;
+      function dismissReply(id, reply) {
+        if (
+          !mounted.current ||
+          !reply ||
+          reply.running ||
+          tracked.current.get(id) !== reply
+        )
+          return;
+        tracked.current.set(id, { seen: true });
+        refreshActivity((n) => n + 1);
+      }
+      function activityOf(id, includeLocal = true) {
+        const status = statuses.get(id);
+        if (status?.pendingInteraction) return "waiting";
+        if (status?.running ?? byId[id].running) return "running";
+        if (status?.completionFailed) return "failed";
+        if (
+          status?.completionUnread ||
+          (includeLocal && runs.has(id) && !runs.get(id).seen)
+        )
+          return "completed";
+        return null;
+      }
       function batch(action, ids) {
         return run(async () => {
           const skipped = [];
@@ -1892,6 +2077,39 @@ window.__ModuleLoader__.load({
         workspaceById.get(owner.get(id))?.title ?? t("ungrouped");
       const visible = (id) =>
         valid(id) && (rename?.id === id || showArchived || !archives.has(id));
+      // Hold positions, not permissions or membership. A busy session updating
+      // must not move the drop target or unmount the inline editor.
+      const [held, setHeld] = React.useState(null);
+      function holdOrder(id, key) {
+        setHeld({
+          id,
+          key,
+          times: new Map(list.ids.map((sid) => [sid, byId[sid]?.updatedAt])),
+          activity: key === "activity" ? activityOf(id) : null,
+        });
+      }
+      const holding =
+        held && (menu || rename || drag.current)
+          ? { ...held, visible: false }
+          : null;
+      const rankAt = (id) =>
+        holding?.times.has(id) ? holding.times.get(id) : byId[id]?.updatedAt;
+      // A removed source need not fire blur/dragend. Match the actual rendered
+      // copy, since the same session may still appear in its home workspace.
+      React.useEffect(() => {
+        if (!held || holding?.visible) return;
+        setHeld(null);
+        if (menu) closeMenu(false);
+        if (rename) {
+          composing.current = false;
+          setRename(null);
+          if (!busy) setNotice(t("editGone"));
+        }
+        if (drag.current === held.id) {
+          drag.current = null;
+          setOver(null);
+        }
+      }, [holding, held]);
       function ordered(ids, key) {
         if (prefs.mode === "hybrid" && key !== "pins")
           return reconcile(ids, prefs.orders[key]);
@@ -1901,23 +2119,25 @@ window.__ModuleLoader__.load({
             locked = new Set(fixed);
           return [
             ...fixed,
-            ...recent(
+            ...byTime(
               ids.filter((id) => !locked.has(id)),
-              byId,
+              rankAt,
             ),
           ];
         }
         return prefs.mode === "recent"
-          ? recent(ids, byId)
+          ? byTime(ids, rankAt)
           : key === "pins"
             ? reconcilePins(ids, prefs.orders[key])
             : reconcile(ids, prefs.orders[key]);
       }
       const lockedPins = new Set(prefs.locked || []);
-      const pinIds = ordered(
-        ws.pinnedSessionIds.filter((id) => !archives.has(id)),
-        "pins",
+      const unarchivedPins = ws.pinnedSessionIds.filter(
+        (id) => !archives.has(id),
       );
+      // Inactive tabs need counts, not a fresh sort on every status update.
+      const pinIds =
+        view === "pins" ? ordered(unarchivedPins, "pins") : unarchivedPins;
       // Recent is a shortcut, never a transfer out of the home workspace.
       // Use calendar midnights (not 24-hour arithmetic) across DST boundaries.
       const today = localDayStart(day),
@@ -1930,18 +2150,15 @@ window.__ModuleLoader__.load({
         : windowStart.getTime();
       const tomorrow = localDayStart(day);
       tomorrow.setDate(today.getDate() + 1);
-      const recentIds = recent(
-        list.ids.filter(
-          (id) =>
-            valid(id) &&
-            !byId[id].blank &&
-            !pins.has(id) &&
-            !archives.has(id) &&
-            byId[id].updatedAt != null &&
-            byId[id].updatedAt >= startTime &&
-            byId[id].updatedAt < tomorrow.getTime(),
-        ),
-        byId,
+      const recentIds = list.ids.filter(
+        (id) =>
+          valid(id) &&
+          !byId[id].blank &&
+          !pins.has(id) &&
+          !archives.has(id) &&
+          rankAt(id) != null &&
+          rankAt(id) >= startTime &&
+          rankAt(id) < tomorrow.getTime(),
       );
       const workspaceIds = reconcile(
         groups.map((g) => g.workspaceId),
@@ -1964,6 +2181,90 @@ window.__ModuleLoader__.load({
         },
       ];
       if (!workspaceGroups.at(-1).sessionIds.length) workspaceGroups.pop();
+      const activityGroups = {
+        waiting: [],
+        failed: [],
+        completed: [],
+        running: [],
+      };
+      let activityCount = 0;
+      for (const id of list.ids) {
+        if (!eligible(id)) continue;
+        if (ready) {
+          const status = statuses.get(id);
+          const next = trackReply(
+            id,
+            tracked.current.get(id),
+            status?.running ?? byId[id].running,
+            status,
+          );
+          if (next) runs.set(id, next);
+        }
+        if (!shortcutEligible(id)) continue;
+        const kind =
+          holding?.id === id && holding.activity
+            ? holding.activity
+            : activityOf(id);
+        if (!kind) continue;
+        activityGroups[kind].push(id);
+        activityCount++;
+      }
+      React.useEffect(() => {
+        tracked.current = runs;
+      }, [runs]);
+      const reply = runs.get(active);
+      const covered = Boolean(
+        find || panel || editor || archiveConfirm || batchConfirm || report,
+      );
+      const viewingReply =
+        ready &&
+        reply &&
+        !reply.seen &&
+        !covered &&
+        activityOf(active) === "completed";
+      React.useEffect(() => {
+        if (!viewingReply || typeof document === "undefined") return;
+        return watchReply(active, reply.after, () =>
+          dismissReply(active, reply),
+        );
+      }, [active, reply, viewingReply]);
+      const activitySummary = t("activitySummary").replace(
+        /\{(\w+)\}/g,
+        (_, key) => activityGroups[key].length,
+      );
+      const views = [
+        ["pins", t("pinsTab"), t("pins"), pinIds.filter(visible).length],
+        ["recent", t("recentTab"), t("recentSessions"), recentIds.length],
+        [
+          "activity",
+          t("activity"),
+          t("activity") + ": " + activitySummary,
+          activityCount,
+        ],
+        [
+          "workspaces",
+          t("workspaces"),
+          t("workspaces"),
+          workspaceGroups.length,
+        ],
+      ];
+      function showView(id) {
+        if (rename || busy) return;
+        hidePreview();
+        if (id === view) {
+          if (scrollBox.current) scrollBox.current.scrollTop = 0;
+          return;
+        }
+        viewScroll.current[view] = scrollBox.current?.scrollTop ?? 0;
+        setSelected([]);
+        anchor.current = null;
+        setActivityOpen(id === "activity");
+        if (id === "workspaces") {
+          if (pinsOpen) update({ pinsOpen: false });
+        } else if (id !== "activity" && (!pinsOpen || prefs.tab !== id)) {
+          update({ tab: id, ...(!pinsOpen && { pinsOpen: true }) });
+        }
+      }
       const allFolded = workspaceGroups.every((g) => fold[g.workspaceId]);
       function reorder(key, ids, id, before) {
         const currentPrefs = prefsRef.current;
@@ -1990,6 +2291,12 @@ window.__ModuleLoader__.load({
       function eligible(id) {
         return valid(id) && !byId[id].blank && !archives.has(id);
       }
+      function shortcutEligible(id) {
+        return (
+          eligible(id) &&
+          (pins.has(id) || !prefs.hiddenWorkspaces?.includes(owner.get(id)))
+        );
+      }
       function shownIds(key, ids) {
         return ids.filter((id) => visible(id) && eligible(id));
       }
@@ -2013,6 +2320,8 @@ window.__ModuleLoader__.load({
           content: "tabContent",
         },
         SEARCH_GROUP_LABELS = {
+          visited: "visited",
+          recent: "quickRecent",
           sessions: "groupSessions",
           workspaces: "groupWorkspaces",
           content: "groupContent",
@@ -2147,13 +2456,16 @@ window.__ModuleLoader__.load({
       const [findTab, setFindTab] = React.useState("all");
       // The palette opens simple. Narrow the host query before its result cap
       // and also check local matches against the same filters.
-      const [searchFilters, setSearchFilters] = React.useState({
-        open: false,
+      const defaultFilters = {
         project: "",
         workspace: "",
         date: "all",
         pinned: false,
         archived: false,
+      };
+      const [searchFilters, setSearchFilters] = React.useState({
+        open: false,
+        ...defaultFilters,
       });
       const [lastContext, setFindContext] = React.useState(null);
       const findContextRequest = React.useRef(null);
@@ -2599,14 +2911,37 @@ window.__ModuleLoader__.load({
       // never pushed out by a workspace whose name happens to contain the term.
       function searchRows() {
         if (searchText === "") {
-          const empty = [];
+          // Keep the order captured on open, but check live membership and
+          // filters. A quick switch never restores an archived conversation.
+          const quick = [];
+          for (const [id, group] of find.suggestions) {
+            if (id === active || !shortcutEligible(id)) continue;
+            const entry = {
+              id,
+              group,
+              title: displayTitle(id),
+              workspace: label(id),
+              workspaceKey: owner.get(id) ?? "ungrouped",
+              project: project(id),
+              updatedAt: byId[id].updatedAt,
+              pinned: pins.has(id),
+              archived: false,
+            };
+            if (passesSearchFilters(entry)) quick.push(entry);
+            if (quick.length === 8) break;
+          }
           return {
-            total: 0,
-            counts: { all: 0, sessions: 0, workspaces: 0, content: 0 },
-            all: empty,
-            titleRows: empty,
-            workspaceRows: empty,
-            bodyRows: empty,
+            total: quick.length,
+            counts: {
+              all: quick.length,
+              sessions: 0,
+              workspaces: 0,
+              content: 0,
+            },
+            all: quick,
+            titleRows: [],
+            workspaceRows: [],
+            bodyRows: [],
           };
         }
         const needle = normalizeSearch(searchText),
@@ -2833,7 +3168,8 @@ window.__ModuleLoader__.load({
         restorePending.current = null;
         setRestoreStatus("");
         closeFindContext();
-        setFind({ query });
+        if (!sanitizeQuery(query).trim()) setFindTab("all");
+        setFind({ query, suggestions: find.suggestions });
       }
       function shortPath(path) {
         if (typeof path !== "string") return "";
@@ -2852,7 +3188,21 @@ window.__ModuleLoader__.load({
         setSearchFilters((value) => ({ ...value, open: false }));
         setFindTab("all");
         setRestoreStatus("");
-        setFind({ query: "" });
+        const suggestions = new Map(previous.map((id) => [id, "visited"]));
+        for (const id of recent([...pinIds, ...recentIds], byId)) {
+          if (
+            id === active ||
+            suggestions.has(id) ||
+            !shortcutEligible(id) ||
+            !(
+              byId[id].updatedAt >= startTime &&
+              byId[id].updatedAt < tomorrow.getTime()
+            )
+          )
+            continue;
+          suggestions.set(id, "recent");
+        }
+        setFind({ query: "", suggestions });
       }
       function closeFind() {
         restorePending.current = null;
@@ -2925,22 +3275,8 @@ window.__ModuleLoader__.load({
           },
         );
       }
-      function locateCurrent() {
-        if (!active) return;
-        const key = owner.get(active) ?? "ungrouped";
-        if (prefs.hiddenWorkspaces?.includes(key))
-          update({
-            hiddenWorkspaces: prefs.hiddenWorkspaces.filter((x) => x !== key),
-          });
-        if (fold[key]) {
-          const next = { ...fold };
-          delete next[key];
-          setFold(next);
-        }
-        if (archives.has(active)) setShowArchived(true);
-        setReveal({ id: active });
-      }
-      function navigateToWorkspace(id) {
+      function exposeWorkspace(id) {
+        if (view === "activity") showView("workspaces");
         const key = owner.get(id) ?? "ungrouped";
         if (prefs.hiddenWorkspaces?.includes(key))
           update({
@@ -2951,7 +3287,16 @@ window.__ModuleLoader__.load({
           delete next[key];
           setFold(next);
         }
-        setRevealWorkspace(key);
+        return key;
+      }
+      function locateCurrent() {
+        if (!active) return;
+        exposeWorkspace(active);
+        if (archives.has(active)) setShowArchived(true);
+        setReveal({ id: active });
+      }
+      function navigateToWorkspace(id) {
+        setRevealWorkspace(exposeWorkspace(id));
       }
       // Cmd/Ctrl+F belongs to the global search from any conversation. The
       // listener runs in the capture phase so the browser's own find never
@@ -3081,6 +3426,7 @@ window.__ModuleLoader__.load({
         const next = target(key, ids, rowId, e);
         const id = drag.current;
         drag.current = null;
+        setHeld(null);
         setOver(null);
         if (!next) return;
         run(async () => {
@@ -3105,6 +3451,7 @@ window.__ModuleLoader__.load({
       }
       function openMenu(id, origin) {
         if (lock.current || rename) return;
+        holdOrder(id, menuKey.current);
         actionOrigin.current = origin;
         setMenu(id);
         drag.current = null;
@@ -3202,23 +3549,16 @@ window.__ModuleLoader__.load({
       }
       function row(id, key, ids, fixed = false, members = ids) {
         if (!visible(id)) return null;
+        if (holding?.id === id && holding.key === key) holding.visible = true;
         const archived = archives.has(id),
+          projectName = byId[id].blank ? "" : project(id),
+          workspaceName = label(id),
           status = statuses.get(id),
-          waiting = !archived && !byId[id].blank && waitingFor(status),
-          running = !waiting && (status?.running ?? byId[id].running),
-          failed =
-            !waiting &&
-            !running &&
-            !archived &&
-            !byId[id].blank &&
-            status?.completionFailed === true,
-          completed =
-            !waiting &&
-            !failed &&
-            !running &&
-            !archived &&
-            !byId[id].blank &&
-            status?.completionUnread === true;
+          activity = eligible(id) ? activityOf(id, key === "activity") : null,
+          waiting = activity === "waiting" && waitingFor(status),
+          running = activity === "running",
+          failed = activity === "failed",
+          completed = activity === "completed";
         const fixedOrder = key === "pins" && prefs.mode === "hybrid";
         const movable =
           !fixed && eligible(id) && (!fixedOrder || lockedPins.has(id));
@@ -3251,9 +3591,13 @@ window.__ModuleLoader__.load({
             orders,
           });
         }
-        const unread = status?.completionUnread === true;
+        const unread = completed || status?.completionUnread === true;
         const markAllowed =
           !archived && (!api.can || api.can(id, "sessionStatus/mark"));
+        const localOnly =
+          completed &&
+          !status?.completionUnread &&
+          (!markAllowed || !readingReady);
         const forkAllowed = !api.can || api.can(id, "session/fork");
         return h(
           "div",
@@ -3307,6 +3651,7 @@ window.__ModuleLoader__.load({
                   return;
                 }
                 hidePreview();
+                holdOrder(id, key);
                 dragSource.current = key;
                 drag.current = id;
                 e.dataTransfer.setData("text/plain", id);
@@ -3314,6 +3659,7 @@ window.__ModuleLoader__.load({
               },
               onDragEnd: () => {
                 drag.current = null;
+                setHeld(null);
                 setOver(null);
               },
               onDragOver: fixed ? undefined : (e) => hover(e, key, ids, id),
@@ -3337,11 +3683,14 @@ window.__ModuleLoader__.load({
                   className: "gp-project",
                   style: {
                     "--gp-tint":
-                      prefs.colors?.[project(id)] || tint(project(id)),
+                      prefs.colors?.[projectName] || tint(projectName),
                   },
-                  title: label(id),
+                  title:
+                    projectName === workspaceName
+                      ? workspaceName
+                      : `${projectName} · ${workspaceName}`,
                 },
-                project(id),
+                projectName,
               ),
             rename?.id === id && rename.key === key
               ? h(
@@ -3423,6 +3772,7 @@ window.__ModuleLoader__.load({
                   "button",
                   {
                     className: "gp-title",
+                    "aria-current": id === active ? "true" : undefined,
                     "aria-keyshortcuts": !movable
                       ? undefined
                       : "Alt+ArrowUp Alt+ArrowDown",
@@ -3561,12 +3911,14 @@ window.__ModuleLoader__.load({
               },
               ...[
                 "rename",
-                ...(markAllowed ? [unread ? "markRead" : "markUnread"] : []),
+                ...(localOnly
+                  ? ["dismissReply"]
+                  : markAllowed
+                    ? [unread ? "markRead" : "markUnread"]
+                    : []),
                 ...(forkAllowed ? ["fork"] : []),
                 "copySessionId",
-                ...(key === "pins" || key === "recent"
-                  ? ["navigateWorkspace"]
-                  : []),
+                ...(key === "pins" || fixed ? ["navigateWorkspace"] : []),
                 archived ? "restore" : "archive",
                 ...(movable || (fixedOrder && eligible(id))
                   ? ["up", "down"]
@@ -3604,14 +3956,19 @@ window.__ModuleLoader__.load({
                         void copySessionIdText(id);
                         return;
                       }
+                      if (action === "dismissReply")
+                        return dismissReply(id, runs.get(id));
                       if (action === "markRead" || action === "markUnread") {
                         if (!readingReady) return;
+                        const completion = runs.get(id);
                         return run(async () => {
                           try {
                             await api.mark(id, action === "markUnread");
                           } catch {
                             throw new Error(t("readingFailed"));
                           }
+                          if (action === "markRead")
+                            dismissReply(id, completion);
                         });
                       }
                       if (action === "fork")
@@ -3726,7 +4083,7 @@ window.__ModuleLoader__.load({
                 id,
                 key,
                 key === "pins" ? pinIds : items,
-                key === "recent",
+                key !== "pins",
                 items,
               ),
             ),
@@ -3753,8 +4110,8 @@ window.__ModuleLoader__.load({
       }
       function recentList() {
         const sections = { today: [], yesterday: [], older: [] };
-        for (const id of recentIds) {
-          const ts = byId[id].updatedAt;
+        for (const id of byTime(recentIds, rankAt)) {
+          const ts = rankAt(id);
           sections[
             ts >= today ? "today" : ts >= yesterday ? "yesterday" : "older"
           ].push(id);
@@ -4062,6 +4419,27 @@ window.__ModuleLoader__.load({
           ),
         );
       }
+      function menuOption(field, value) {
+        const checked =
+          (field === "mode" ? prefs.mode : prefs.view || "flat") === value;
+        return h(
+          "button",
+          {
+            key: value,
+            type: "button",
+            disabled: busy || ws.phase !== "ready",
+            "aria-pressed": checked,
+            onClick: (e) => {
+              const popup = e.currentTarget.closest("details");
+              popup.open = false;
+              popup.querySelector("summary").focus();
+              if (!checked) update({ [field]: value });
+            },
+          },
+          t(value),
+          h("span", { "aria-hidden": "true" }, checked ? "✓" : ""),
+        );
+      }
       if (!p.wide)
         return h(
           "button",
@@ -4072,8 +4450,6 @@ window.__ModuleLoader__.load({
         "section",
         {
           className: "gp",
-          ref: scrollBox,
-          onScroll: hidePreview,
           "aria-label": t("pins"),
           onKeyDown: (e) => {
             if (
@@ -4263,31 +4639,6 @@ window.__ModuleLoader__.load({
               t("cancel"),
             ),
           ),
-        h(
-          "div",
-          { className: "gp-header gp-actions-row" },
-          h(
-            "button",
-            {
-              className: "gp-action gp-action-primary",
-              onClick: () => api.start(),
-            },
-            "+ " + t("new"),
-          ),
-          h(
-            "button",
-            {
-              className: "gp-action",
-              disabled:
-                busy ||
-                Boolean(editor) ||
-                ws.phase !== "ready" ||
-                ws.state === "loading",
-              onClick: addWorkspace,
-            },
-            "+ " + t("add"),
-          ),
-        ),
         (ws.phase !== "ready" || ws.state === "loading") &&
           h("div", { className: "gp-note", role: "status" }, t("loading")),
         ws.error &&
@@ -4311,73 +4662,36 @@ window.__ModuleLoader__.load({
           h(
             "button",
             {
-              className: "gp-fold",
-              disabled: Boolean(rename),
-              "aria-expanded": pinsOpen,
-              onClick: (e) =>
-                toggleFold(e?.currentTarget, () => setPinsOpen(!pinsOpen)),
+              type: "button",
+              className: "gp-back",
+              disabled: !previous.length || busy || Boolean(rename),
+              title: previous.length
+                ? t("switchBack") + ": " + displayTitle(previous[0])
+                : t("switchBack"),
+              "aria-label": t("switchBack"),
+              onClick: () => {
+                if (!previous.length || busy || rename) return;
+                hidePreview();
+                locateGeneration++;
+                api.open(previous[0]);
+              },
             },
-            pinsOpen ? "▾" : "▸",
-          ),
-          h(
-            "div",
-            { className: "gp-tabs", role: "tablist" },
-            [
-              ["pins", t("pins"), pinIds.filter(visible).length],
-              ["recent", t("recentSessions"), recentIds.length],
-            ].map(([id, label, count]) =>
-              h(
-                "button",
-                {
-                  key: id,
-                  type: "button",
-                  role: "tab",
-                  id: "gp-tab-" + id,
-                  tabIndex: prefs.tab === id ? 0 : -1,
-                  "aria-controls":
-                    pinsOpen && prefs.tab === id ? "gp-content" : undefined,
-                  onKeyDown: (e) => {
-                    if (
-                      !["ArrowRight", "ArrowLeft", "Home", "End"].includes(
-                        e.key,
-                      )
-                    )
-                      return;
-                    e.preventDefault();
-                    const next =
-                      e.key === "Home"
-                        ? "pins"
-                        : e.key === "End"
-                          ? "recent"
-                          : id === "pins"
-                            ? "recent"
-                            : "pins";
-                    const target = e.currentTarget.parentElement.querySelector(
-                      `[data-tab="${next}"]`,
-                    );
-                    target.focus();
-                    target.click();
-                  },
-                  "data-tab": id,
-                  className: "gp-tab",
-                  "aria-selected": prefs.tab === id,
-                  title: label,
-                  onClick: () => {
-                    if (prefsRef.current.tab !== id) {
-                      setSelected([]);
-                      anchor.current = null;
-                    }
-                    if (prefsRef.current.tab !== id)
-                      save({ ...prefsRef.current, tab: id });
-                  },
-                },
-                label,
-                h(
-                  "span",
-                  { className: "gp-count", "aria-hidden": "true" },
-                  String(count),
-                ),
-              ),
+            h(
+              "svg",
+              {
+                width: 16,
+                height: 16,
+                viewBox: "0 0 16 16",
+                "aria-hidden": "true",
+              },
+              h("path", {
+                d: "M13 8H3m5-5L3 8l5 5",
+                fill: "none",
+                stroke: "currentColor",
+                strokeWidth: 1.5,
+                strokeLinecap: "round",
+                strokeLinejoin: "round",
+              }),
             ),
           ),
           h(
@@ -4385,8 +4699,9 @@ window.__ModuleLoader__.load({
             {
               ref: findTrigger,
               className: "gp-search-open",
-              title: t("searchOpen"),
+              title: t("searchOpen") + " · " + shortcutLabel,
               "aria-label": t("searchOpen"),
+              "aria-keyshortcuts": "Meta+f Control+f",
               disabled: busy || Boolean(rename),
               onClick: openFind,
             },
@@ -4410,9 +4725,45 @@ window.__ModuleLoader__.load({
             locateIcon(),
           ),
           h(
+            "button",
+            {
+              type: "button",
+              className: "gp-new",
+              title: t("new"),
+              "aria-label": t("new"),
+              disabled: busy || Boolean(rename),
+              onClick: () => {
+                if (!lock.current && !busy && !rename) api.start();
+              },
+            },
+            h(
+              "svg",
+              {
+                width: 16,
+                height: 16,
+                viewBox: "0 0 16 16",
+                "aria-hidden": "true",
+              },
+              h("path", {
+                d: "M8 2.5v11M2.5 8h11",
+                stroke: "currentColor",
+                strokeWidth: 1.5,
+                strokeLinecap: "round",
+              }),
+            ),
+          ),
+          h(
             "details",
             {
               className: "gp-sort",
+              onToggle: (e) => {
+                if (e.currentTarget.open && scrollBox.current) {
+                  e.currentTarget.style.setProperty(
+                    "--gp-room",
+                    `${scrollBox.current.clientHeight}px`,
+                  );
+                }
+              },
               onBlur: (e) => {
                 if (!e.currentTarget.contains(e.relatedTarget))
                   e.currentTarget.open = false;
@@ -4435,7 +4786,19 @@ window.__ModuleLoader__.load({
                   if (busy || ws.phase !== "ready") e.preventDefault();
                 },
               },
-              "⋯",
+              h(
+                "svg",
+                {
+                  width: 16,
+                  height: 16,
+                  viewBox: "0 0 16 16",
+                  fill: "currentColor",
+                  "aria-hidden": "true",
+                },
+                ...[3, 8, 13].map((cx) =>
+                  h("circle", { key: cx, cx, cy: 8, r: 1.2 }),
+                ),
+              ),
             ),
             h(
               "div",
@@ -4445,42 +4808,10 @@ window.__ModuleLoader__.load({
                 "aria-label": t("sort"),
               },
               ...["manual", "recent", "hybrid"].map((mode) =>
-                h(
-                  "button",
-                  {
-                    key: mode,
-                    type: "button",
-                    disabled: busy || ws.phase !== "ready",
-                    "aria-pressed": prefs.mode === mode,
-                    onClick: (e) => {
-                      const popup = e.currentTarget.closest("details");
-                      popup.open = false;
-                      popup.querySelector("summary").focus();
-                      if (mode === prefs.mode) return;
-                      update({ mode });
-                    },
-                  },
-                  t(mode),
-                  h(
-                    "span",
-                    { "aria-hidden": "true" },
-                    prefs.mode === mode ? "✓" : "",
-                  ),
-                ),
+                menuOption("mode", mode),
               ),
               ...["flat", "project", "custom"].map((view) =>
-                h(
-                  "button",
-                  {
-                    key: view,
-                    "aria-pressed": (prefs.view || "flat") === view,
-                    onClick: (e) => {
-                      e.currentTarget.closest("details").open = false;
-                      update({ view });
-                    },
-                  },
-                  t(view),
-                ),
+                menuOption("view", view),
               ),
               h(
                 "button",
@@ -4494,174 +4825,303 @@ window.__ModuleLoader__.load({
               ),
             ),
           ),
-        ),
-        pinsOpen &&
-          prefs.tab === "pins" &&
           h(
             "div",
             {
-              className: "gp-drop",
-              id: "gp-content",
-              role: "tabpanel",
-              "aria-labelledby": "gp-tab-pins",
-              "data-drop": indicator("pins", pinIds),
-              onDragOver: (e) => hover(e, "pins", pinIds),
-              onDragLeave: leave,
-              onDrop: (e) => drop(e, "pins", pinIds),
-            },
-            h("div", { className: "gp-pins" }, pinList()),
-          ),
-        pinsOpen &&
-          prefs.tab === "recent" &&
-          h(
-            "section",
-            {
-              className: "gp-group gp-recent",
-              id: "gp-content",
-              role: "tabpanel",
-              "aria-labelledby": "gp-tab-recent",
-              "aria-label": t("recentSessions"),
-            },
-            recentIds.length > 0
-              ? recentList()
-              : h("div", { className: "gp-note gp-empty" }, t("emptyWindow")),
-          ),
-        h(
-          "div",
-          { className: "gp-header gp-section" },
-          h("strong", null, t("workspaces")),
-          h(
-            "span",
-            { className: "gp-count", "aria-hidden": "true" },
-            String(groups.length),
-          ),
-          h(
-            "button",
-            {
-              type: "button",
-              className: "gp-fold-all",
-              disabled: Boolean(rename),
-              onClick: (e) =>
-                toggleFold(e?.currentTarget, () => foldWorkspaces(allFolded)),
-            },
-            t(allFolded ? "expandAll" : "collapseAll"),
-          ),
-        ),
-        ...workspaceGroups.map((g) => {
-          const ids = ordered(g.sessionIds, g.workspaceId),
-            shown = ids.filter(visible);
-          return h(
-            "section",
-            {
-              key: g.workspaceId,
-              className: "gp-group",
-              "data-workspace": g.workspaceId,
-              "data-drop": indicator(g.workspaceId, ids),
-              onDragOver: (e) => hover(e, g.workspaceId, ids),
-              onDragLeave: leave,
-              onDrop: (e) => drop(e, g.workspaceId, ids),
-            },
-            h(
-              "div",
-              {
-                className: "gp-header",
-                "data-flash":
-                  flashWorkspace === g.workspaceId ? "true" : undefined,
-                draggable: g.workspaceId !== "ungrouped" && !rename && !busy,
-                onDragStart: (e) => {
-                  workspaceDrag.current = g.workspaceId;
-                  e.dataTransfer.setData("text/plain", g.workspaceId);
-                  e.stopPropagation();
-                },
-                onDragEnd: () => {
-                  workspaceDrag.current = null;
-                },
-                onDragOver: (e) => {
-                  if (workspaceDrag.current) {
-                    e.preventDefault();
-                    e.stopPropagation();
-                  }
-                },
-                onDrop: (e) => {
-                  if (workspaceDrag.current) {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    const box = e.currentTarget.getBoundingClientRect();
-                    arrangeWorkspaces(
-                      workspaceDrag.current,
-                      g.workspaceId,
-                      e.clientY >= box.top + box.height / 2,
-                    );
-                    workspaceDrag.current = null;
-                  }
-                },
+              className: "gp-tabs",
+              role: "tablist",
+              "aria-label": t("sidebarViews"),
+              onKeyDown: (e) => {
+                if (
+                  e.altKey ||
+                  e.ctrlKey ||
+                  e.metaKey ||
+                  e.shiftKey ||
+                  e.isComposing
+                )
+                  return;
+                const at = views.findIndex(([id]) => id === view);
+                const index = {
+                  Home: 0,
+                  End: views.length - 1,
+                  ArrowLeft: (at + views.length - 1) % views.length,
+                  ArrowRight: (at + 1) % views.length,
+                }[e.key];
+                if (!Number.isInteger(index)) return;
+                e.preventDefault();
+                const button =
+                  e.currentTarget.querySelectorAll('[role="tab"]')[index];
+                button.focus();
+                showView(views[index][0]);
               },
+            },
+            views.map(([id, caption, description, count]) =>
               h(
                 "button",
                 {
+                  key: id,
                   type: "button",
-                  className: "gp-workspace-toggle",
-                  title: g.title,
-                  disabled: Boolean(rename),
-                  "aria-expanded": !fold[g.workspaceId],
-                  onClick: (e) =>
-                    toggleFold(e?.currentTarget, () =>
-                      setFold((current) => ({
-                        ...current,
-                        [g.workspaceId]: !current[g.workspaceId],
-                      })),
-                    ),
+                  role: "tab",
+                  id: "gp-tab-" + id,
+                  tabIndex: view === id ? 0 : -1,
+                  "aria-controls": view === id ? "gp-content" : undefined,
+                  "data-tab": id,
+                  "data-waiting":
+                    id === "activity" && activityGroups.waiting.length > 0
+                      ? "true"
+                      : undefined,
+                  className: "gp-tab",
+                  disabled: busy || Boolean(rename),
+                  "aria-selected": view === id,
+                  "aria-label":
+                    id === "activity"
+                      ? description
+                      : description + " · " + count,
+                  title:
+                    id === "activity"
+                      ? description
+                      : description + " · " + count,
+                  onClick: () => showView(id),
                 },
-                h(
-                  "span",
-                  { className: "gp-chevron", "aria-hidden": "true" },
-                  fold[g.workspaceId] ? "▸" : "▾",
-                ),
-                h("strong", null, g.title),
+                caption,
                 h(
                   "span",
                   { className: "gp-count", "aria-hidden": "true" },
-                  String(shown.length),
+                  String(count),
                 ),
               ),
-              g.workspaceId !== "ungrouped" &&
+            ),
+          ),
+        ),
+        h(
+          "div",
+          { className: "gp-scroll", ref: scrollBox, onScroll: hidePreview },
+          view === "pins" &&
+            h(
+              "div",
+              {
+                className: "gp-drop",
+                id: "gp-content",
+                role: "tabpanel",
+                "aria-labelledby": "gp-tab-pins",
+                "data-drop": indicator("pins", pinIds),
+                onDragOver: (e) => hover(e, "pins", pinIds),
+                onDragLeave: leave,
+                onDrop: (e) => drop(e, "pins", pinIds),
+              },
+              h("div", { className: "gp-pins" }, pinList()),
+            ),
+          view === "recent" &&
+            h(
+              "section",
+              {
+                className: "gp-group gp-recent",
+                id: "gp-content",
+                role: "tabpanel",
+                "aria-labelledby": "gp-tab-recent",
+                "aria-label": t("recentSessions"),
+              },
+              recentIds.length > 0
+                ? recentList()
+                : h("div", { className: "gp-note gp-empty" }, t("emptyWindow")),
+            ),
+          view === "activity" &&
+            h(
+              "section",
+              {
+                className: "gp-activity",
+                id: "gp-content",
+                role: "tabpanel",
+                "aria-labelledby": "gp-tab-activity",
+              },
+              activityCount
+                ? Object.entries(activityGroups).map(([kind, items]) =>
+                    bucket(
+                      "activity:" + kind,
+                      t(kind),
+                      byTime(items, rankAt),
+                      "activity",
+                    ),
+                  )
+                : h(
+                    "div",
+                    { className: "gp-note gp-empty", role: "status" },
+                    t("activityEmpty"),
+                  ),
+            ),
+          view !== "activity" &&
+            h(
+              "div",
+              view === "workspaces"
+                ? {
+                    id: "gp-content",
+                    role: "tabpanel",
+                    "aria-labelledby": "gp-tab-workspaces",
+                  }
+                : { className: "gp-below-shortcuts" },
+              h(
+                "div",
+                { className: "gp-header gp-section" },
+                h("strong", null, t("workspaces")),
                 h(
-                  "button",
-                  { title: t("new"), onClick: () => api.start(g.workspaceId) },
-                  "+",
+                  "span",
+                  { className: "gp-count", "aria-hidden": "true" },
+                  String(workspaceGroups.length),
                 ),
-              g.workspaceId !== "ungrouped" &&
-                api.canEditWorkspace?.(g.workspaceId) !== false &&
                 h(
                   "button",
                   {
-                    title: t(api.editWorkspace ? "editWorkspace" : "rename"),
-                    onClick: () =>
-                      api.editWorkspace
-                        ? api.editWorkspace(g.workspaceId)
-                        : setEditor({
-                            label: t("rename"),
-                            value: g.title,
-                            submit: (title) =>
-                              api.renameWorkspace(g.workspaceId, title),
-                          }),
+                    className: "gp-action",
+                    title: t("add"),
+                    "aria-label": t("add"),
+                    disabled:
+                      busy ||
+                      Boolean(rename) ||
+                      Boolean(editor) ||
+                      ws.phase !== "ready" ||
+                      ws.state === "loading",
+                    onClick: addWorkspace,
                   },
-                  "✎",
+                  "+",
                 ),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "gp-fold-all",
+                    disabled: Boolean(rename),
+                    onClick: (e) =>
+                      toggleFold(e?.currentTarget, () =>
+                        foldWorkspaces(allFolded),
+                      ),
+                  },
+                  t(allFolded ? "expandAll" : "collapseAll"),
+                ),
+              ),
+              ...workspaceGroups.map((g) => {
+                const ids = ordered(g.sessionIds, g.workspaceId),
+                  shown = ids.filter(visible);
+                return h(
+                  "section",
+                  {
+                    key: g.workspaceId,
+                    className: "gp-group",
+                    "data-workspace": g.workspaceId,
+                    "data-drop": indicator(g.workspaceId, ids),
+                    onDragOver: (e) => hover(e, g.workspaceId, ids),
+                    onDragLeave: leave,
+                    onDrop: (e) => drop(e, g.workspaceId, ids),
+                  },
+                  h(
+                    "div",
+                    {
+                      className: "gp-header",
+                      "data-flash":
+                        flashWorkspace === g.workspaceId ? "true" : undefined,
+                      draggable:
+                        g.workspaceId !== "ungrouped" && !rename && !busy,
+                      onDragStart: (e) => {
+                        workspaceDrag.current = g.workspaceId;
+                        e.dataTransfer.setData("text/plain", g.workspaceId);
+                        e.stopPropagation();
+                      },
+                      onDragEnd: () => {
+                        workspaceDrag.current = null;
+                      },
+                      onDragOver: (e) => {
+                        if (workspaceDrag.current) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                        }
+                      },
+                      onDrop: (e) => {
+                        if (workspaceDrag.current) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          const box = e.currentTarget.getBoundingClientRect();
+                          arrangeWorkspaces(
+                            workspaceDrag.current,
+                            g.workspaceId,
+                            e.clientY >= box.top + box.height / 2,
+                          );
+                          workspaceDrag.current = null;
+                        }
+                      },
+                    },
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "gp-workspace-toggle",
+                        title: g.title,
+                        disabled: Boolean(rename),
+                        "aria-expanded": !fold[g.workspaceId],
+                        onClick: (e) =>
+                          toggleFold(e?.currentTarget, () =>
+                            setFold((current) => ({
+                              ...current,
+                              [g.workspaceId]: !current[g.workspaceId],
+                            })),
+                          ),
+                      },
+                      h(
+                        "span",
+                        { className: "gp-chevron", "aria-hidden": "true" },
+                        fold[g.workspaceId] ? "▸" : "▾",
+                      ),
+                      h("strong", null, g.title),
+                      h(
+                        "span",
+                        { className: "gp-count", "aria-hidden": "true" },
+                        String(shown.length),
+                      ),
+                    ),
+                    g.workspaceId !== "ungrouped" &&
+                      h(
+                        "button",
+                        {
+                          title: t("new"),
+                          disabled: busy || Boolean(rename),
+                          onClick: () => api.start(g.workspaceId),
+                        },
+                        "+",
+                      ),
+                    g.workspaceId !== "ungrouped" &&
+                      api.canEditWorkspace?.(g.workspaceId) !== false &&
+                      h(
+                        "button",
+                        {
+                          title: t(
+                            api.editWorkspace ? "editWorkspace" : "rename",
+                          ),
+                          onClick: () =>
+                            api.editWorkspace
+                              ? api.editWorkspace(g.workspaceId)
+                              : setEditor({
+                                  label: t("rename"),
+                                  value: g.title,
+                                  submit: (title) =>
+                                    api.renameWorkspace(g.workspaceId, title),
+                                }),
+                        },
+                        "✎",
+                      ),
+                  ),
+                  !fold[g.workspaceId] &&
+                    shown.map((id) => row(id, g.workspaceId, ids)),
+                );
+              }),
+              h(
+                "label",
+                { className: "gp-note gp-archive-toggle" },
+                h("input", {
+                  type: "checkbox",
+                  checked: showArchived,
+                  onChange: (e) => setShowArchived(e.target.checked),
+                }),
+                t("archived"),
+              ),
             ),
-            !fold[g.workspaceId] &&
-              shown.map((id) => row(id, g.workspaceId, ids)),
-          );
-        }),
-        h(
-          "label",
-          { className: "gp-note gp-archive-toggle" },
-          h("input", {
-            type: "checkbox",
-            checked: showArchived,
-            onChange: (e) => setShowArchived(e.target.checked),
-          }),
-          t("archived"),
         ),
         find !== null &&
           h(
@@ -4684,13 +5144,15 @@ window.__ModuleLoader__.load({
               const { all, counts, rows, shown, active } = results,
                 total = rows.length;
               const filterCount = searchFilterCount(),
-                projectOptions = Array.from(
-                  new Set(
-                    list.ids
-                      .filter((id) => valid(id) && !byId[id]?.blank)
-                      .map((id) => project(id)),
-                  ),
-                ).sort((a, b) => a.localeCompare(b)),
+                projectOptions = searchFilters.open
+                  ? Array.from(
+                      new Set(
+                        list.ids
+                          .filter((id) => valid(id) && !byId[id]?.blank)
+                          .map((id) => project(id)),
+                      ),
+                    ).sort((a, b) => a.localeCompare(b))
+                  : [],
                 workspaceOptions = workspaceGroups.map((group) => ({
                   key: group.workspaceId,
                   title: group.title,
@@ -4959,14 +5421,7 @@ window.__ModuleLoader__.load({
                           type: "button",
                           className: "gp-find-reset",
                           disabled: filterCount === 0,
-                          onClick: () =>
-                            applyFilter({
-                              project: "",
-                              workspace: "",
-                              date: "all",
-                              pinned: false,
-                              archived: false,
-                            }),
+                          onClick: () => applyFilter(defaultFilters),
                         },
                         st("resetFilters"),
                       ),
@@ -5168,6 +5623,40 @@ window.__ModuleLoader__.load({
                       ),
                     ),
                   ),
+                empty &&
+                  !shown.length &&
+                  h(
+                    "div",
+                    { className: "gp-find-empty" },
+                    h(
+                      "span",
+                      {
+                        className: "gp-find-empty-icon",
+                        "aria-hidden": "true",
+                      },
+                      searchIcon(),
+                    ),
+                    h(
+                      "strong",
+                      null,
+                      filterCount ? st("noFilterMatch") : t("searchEmptyTitle"),
+                    ),
+                    h("span", null, t("searchEmptyHint")),
+                    filterCount > 0 &&
+                      !searchFilters.open &&
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "gp-find-reset",
+                          onClick: () => {
+                            applyFilter(defaultFilters);
+                            findInput.current?.focus?.();
+                          },
+                        },
+                        t("clearQuickFilters"),
+                      ),
+                  ),
                 h(
                   "div",
                   {
@@ -5176,154 +5665,139 @@ window.__ModuleLoader__.load({
                     role: "listbox",
                     "aria-label": t("searchOpen"),
                   },
-                  empty
-                    ? h(
-                        "div",
-                        { className: "gp-find-empty" },
-                        h(
-                          "span",
-                          {
-                            className: "gp-find-empty-icon",
-                            "aria-hidden": "true",
-                          },
-                          searchIcon(),
-                        ),
-                        h("strong", null, t("searchEmptyTitle")),
-                        h("span", null, t("searchEmptyHint")),
-                      )
-                    : shown.map((row, i) => {
-                        const header =
-                          findTab === "all" &&
-                          (i === 0 || row.group !== shown[i - 1].group)
-                            ? h(
-                                "div",
-                                {
-                                  key: "group-" + row.group,
-                                  className: "gp-find-group",
-                                  role: "presentation",
-                                },
-                                t(
-                                  SEARCH_GROUP_LABELS[row.group] ||
-                                    "groupSessions",
-                                ),
-                                h(
-                                  "span",
-                                  { className: "gp-find-count" },
-                                  String(groupCount(row.group)),
-                                ),
-                              )
-                            : null;
-                        return [
-                          header,
-                          h(
+                  shown.map((row, i) => {
+                    const header =
+                      findTab === "all" &&
+                      (i === 0 || row.group !== shown[i - 1].group)
+                        ? h(
                             "div",
                             {
-                              key: row.id + "-item",
-                              className: "gp-find-item",
+                              key: "group-" + row.group,
+                              className: "gp-find-group",
+                              role: "presentation",
                             },
-                            h(
-                              "button",
-                              {
-                                key: row.id,
-                                id: `gp-find-option-${i}`,
-                                role: "option",
-                                "aria-selected": i === active,
-                                tabIndex: -1,
-                                "data-active":
-                                  i === active ? "true" : undefined,
-                                className: "gp-find-row",
-                                title: row.title,
-                                onClick: () => openResult(row),
-                              },
-                              h(
-                                "span",
-                                { className: "gp-find-title" },
-                                ...markedRuns(row.title),
-                                row.idHit
-                                  ? h(
-                                      "span",
-                                      { className: "gp-find-orig" },
-                                      " · ",
-                                      ...markedRuns(row.id),
-                                    )
-                                  : null,
-                                row.orig
-                                  ? h(
-                                      "span",
-                                      {
-                                        key: "orig",
-                                        className: "gp-find-orig",
-                                        title: st("originalTitle"),
-                                      },
-                                      " · " + row.orig,
-                                    )
-                                  : null,
-                              ),
-                              h(
-                                "span",
-                                { className: "gp-find-where" },
-                                row.archived
-                                  ? h(
-                                      "span",
-                                      { className: "gp-find-chip" },
-                                      t("chipArchived"),
-                                    )
-                                  : null,
-                                row.workspace
-                                  ? h(
-                                      "span",
-                                      { className: "gp-find-workspace" },
-                                      row.workspace,
-                                    )
-                                  : null,
-                                ago(row.updatedAt)
-                                  ? h(
-                                      "span",
-                                      { className: "gp-find-time" },
-                                      ago(row.updatedAt),
-                                    )
-                                  : null,
-                              ),
-                              h(
-                                "span",
-                                {
-                                  className: "gp-find-badge",
-                                  "data-match": matchKey(row),
-                                },
-                                t(matchKey(row)),
-                              ),
-                              row.snippet
-                                ? h(
-                                    "span",
-                                    { className: "gp-find-snippet" },
-                                    ...markedRuns(row.snippet),
-                                  )
-                                : null,
+                            t(
+                              SEARCH_GROUP_LABELS[row.group] || "groupSessions",
                             ),
-                            row.bodyHit && searchText !== ""
+                            h(
+                              "span",
+                              { className: "gp-find-count" },
+                              String(groupCount(row.group)),
+                            ),
+                          )
+                        : null;
+                    return [
+                      header,
+                      h(
+                        "div",
+                        {
+                          key: row.id + "-item",
+                          className: "gp-find-item",
+                          "data-quick": empty || undefined,
+                        },
+                        h(
+                          "button",
+                          {
+                            key: row.id,
+                            id: `gp-find-option-${i}`,
+                            role: "option",
+                            "aria-selected": i === active,
+                            tabIndex: -1,
+                            "data-active": i === active ? "true" : undefined,
+                            className: "gp-find-row",
+                            title: row.title,
+                            onClick: () => openResult(row),
+                          },
+                          h(
+                            "span",
+                            { className: "gp-find-title" },
+                            ...markedRuns(row.title),
+                            row.idHit
                               ? h(
-                                  "button",
+                                  "span",
+                                  { className: "gp-find-orig" },
+                                  " · ",
+                                  ...markedRuns(row.id),
+                                )
+                              : null,
+                            row.orig
+                              ? h(
+                                  "span",
                                   {
-                                    key: row.id + "-context",
-                                    type: "button",
-                                    className: "gp-find-context-open",
-                                    title: st("contextOpenHint"),
-                                    onClick: (e) => {
-                                      e.stopPropagation?.();
-                                      requestContext(
-                                        row.id,
-                                        searchText,
-                                        0,
-                                        row.title,
-                                      );
-                                    },
+                                    key: "orig",
+                                    className: "gp-find-orig",
+                                    title: st("originalTitle"),
                                   },
-                                  st("contextOpen"),
+                                  " · " + row.orig,
                                 )
                               : null,
                           ),
-                        ];
-                      }),
+                          h(
+                            "span",
+                            { className: "gp-find-where" },
+                            row.archived
+                              ? h(
+                                  "span",
+                                  { className: "gp-find-chip" },
+                                  t("chipArchived"),
+                                )
+                              : null,
+                            row.workspace
+                              ? h(
+                                  "span",
+                                  { className: "gp-find-workspace" },
+                                  row.workspace,
+                                )
+                              : null,
+                            ago(row.updatedAt)
+                              ? h(
+                                  "span",
+                                  { className: "gp-find-time" },
+                                  ago(row.updatedAt),
+                                )
+                              : null,
+                          ),
+                          !empty &&
+                            h(
+                              "span",
+                              {
+                                className: "gp-find-badge",
+                                "data-match": matchKey(row),
+                              },
+                              t(matchKey(row)),
+                            ),
+                          row.snippet
+                            ? h(
+                                "span",
+                                { className: "gp-find-snippet" },
+                                ...markedRuns(row.snippet),
+                              )
+                            : null,
+                        ),
+                        row.bodyHit && searchText !== ""
+                          ? h(
+                              "button",
+                              {
+                                key: row.id + "-context",
+                                type: "button",
+                                className: "gp-find-context-open",
+                                title: st("contextOpenHint"),
+                                onClick: (e) => {
+                                  e.stopPropagation?.();
+                                  requestContext(
+                                    row.id,
+                                    searchText,
+                                    0,
+                                    row.title,
+                                  );
+                                },
+                              },
+                              st("contextOpen"),
+                            )
+                          : null,
+                      ),
+                    ];
+                  }),
                 ),
                 restoreStatus &&
                   h(
@@ -5399,66 +5873,68 @@ window.__ModuleLoader__.load({
                   "div",
                   { className: "gp-find-hint" },
                   h("span", null, t("searchHint")),
-                  h("span", null, t("searchTabHint")),
-                  h(
-                    "span",
-                    { className: "gp-find-scope-note" },
-                    t("searchScopeNote"),
-                  ),
-                ),
-                h(
-                  "div",
-                  {
-                    className: "gp-find-tabs",
-                    role: "tablist",
-                    "aria-label": t("searchTabs"),
-                    onKeyDown: (e) => {
-                      if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey)
-                        return;
-                      const at = SEARCH_TABS.indexOf(findTab),
-                        count = SEARCH_TABS.length;
-                      const index = {
-                        Home: 0,
-                        End: count - 1,
-                        ArrowLeft: (at + count - 1) % count,
-                        ArrowRight: (at + 1) % count,
-                      }[e.key];
-                      if (!Number.isInteger(index)) return;
-                      e.preventDefault();
-                      setFindTab(SEARCH_TABS[index]);
-                      resetFind();
-                      e.currentTarget
-                        ?.querySelectorAll?.('[role="tab"]')
-                        [index]?.focus();
-                    },
-                  },
-                  SEARCH_TABS.map((key) =>
+                  !empty && h("span", null, t("searchTabHint")),
+                  !empty &&
                     h(
-                      "button",
-                      {
-                        key,
-                        type: "button",
-                        role: "tab",
-                        className: "gp-find-tab",
-                        "aria-selected": findTab === key,
-                        tabIndex: findTab === key ? 0 : -1,
-                        onClick: () => {
-                          setFindTab(key);
-                          resetFind();
-                        },
+                      "span",
+                      { className: "gp-find-scope-note" },
+                      t("searchScopeNote"),
+                    ),
+                ),
+                !empty &&
+                  h(
+                    "div",
+                    {
+                      className: "gp-find-tabs",
+                      role: "tablist",
+                      "aria-label": t("searchTabs"),
+                      onKeyDown: (e) => {
+                        if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey)
+                          return;
+                        const at = SEARCH_TABS.indexOf(findTab),
+                          count = SEARCH_TABS.length;
+                        const index = {
+                          Home: 0,
+                          End: count - 1,
+                          ArrowLeft: (at + count - 1) % count,
+                          ArrowRight: (at + 1) % count,
+                        }[e.key];
+                        if (!Number.isInteger(index)) return;
+                        e.preventDefault();
+                        setFindTab(SEARCH_TABS[index]);
+                        resetFind();
+                        e.currentTarget
+                          ?.querySelectorAll?.('[role="tab"]')
+                          [index]?.focus();
                       },
-                      t(SEARCH_TAB_LABELS[key]),
+                    },
+                    SEARCH_TABS.map((key) =>
                       h(
-                        "span",
+                        "button",
                         {
-                          className: "gp-find-count",
-                          "data-zero": counts[key] === 0 ? "true" : undefined,
+                          key,
+                          type: "button",
+                          role: "tab",
+                          className: "gp-find-tab",
+                          "aria-selected": findTab === key,
+                          tabIndex: findTab === key ? 0 : -1,
+                          onClick: () => {
+                            setFindTab(key);
+                            resetFind();
+                          },
                         },
-                        String(counts[key]),
+                        t(SEARCH_TAB_LABELS[key]),
+                        h(
+                          "span",
+                          {
+                            className: "gp-find-count",
+                            "data-zero": counts[key] === 0 ? "true" : undefined,
+                          },
+                          String(counts[key]),
+                        ),
                       ),
                     ),
                   ),
-                ),
               );
             })(),
           ),
@@ -6034,6 +6510,16 @@ window.__ModuleLoader__.load({
               ?.remove();
           };
         });
+        ctx.slots.inject("conversation.chat.turnTail", () =>
+          ctx.slots.register(
+            {
+              name: "conversation.chat.turnTail",
+              id: "local-global-pins-reply-end",
+              order: -100,
+            },
+            ReplyEnd,
+          ),
+        );
         ctx.slots.inject("conversation.session.header.utilities", () =>
           ctx.slots.register(
             {
