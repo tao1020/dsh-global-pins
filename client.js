@@ -638,6 +638,32 @@ window.__ModuleLoader__.load({
         .slice(0, /\p{Script=Han}/u.test(name) ? 4 : 6)
         .join("");
     }
+    // Keep shortName as the existing color and filter key, not the visible label.
+    const badgeNames = new Map([
+      ["dsh-session-title-format", ["DSH", "Title", "会话标题"]],
+      ["dsh-global-pins", ["DSH", "Pins", "全局置顶"]],
+      ["global-pins-plugin", ["DSH", "Pins", "全局置顶"]],
+      ["tidb-management-service", ["TiDB", "Mgmt", "管理服务"]],
+      ["clinic-ui", ["Clinic", "UI", "前端"]],
+      ["app-delivery", ["App", "Delivery", "交付"]],
+      ["serverless-service", ["Serverless"]],
+    ]);
+    function badgeLines(name, chinese) {
+      const known = badgeNames.get(name.toLowerCase());
+      if (known) return [known[0], known[chinese ? 2 : 1]].filter(Boolean);
+      const parts = name.split(/[\s._/\\-]+/u).filter(Boolean);
+      if (parts.length > 1 && /^(plugin|service|monorepo)$/i.test(parts.at(-1)))
+        parts.pop();
+      if (parts.length > 1) {
+        const first = parts.shift();
+        return [first.toLowerCase() === "dsh" ? "DSH" : first, parts.join("-")];
+      }
+      const word = parts[0] || name;
+      const chars = Array.from(word);
+      if (/\p{Script=Han}/u.test(word) && chars.length > 4)
+        return [chars.slice(0, 4).join(""), chars.slice(4).join("")];
+      return [word];
+    }
     function tint(name) {
       let seed = 0;
       for (const c of name) seed = (seed * 31 + c.codePointAt(0)) >>> 0;
@@ -1106,6 +1132,9 @@ window.__ModuleLoader__.load({
 .gp-row[draggable=true]{cursor:grab}
 .gp-title{flex:1;text-align:start;min-width:0;min-height:28px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:4px 0 4px 2px;border-radius:6px;font-size:12.5px}
 .gp-project{flex:0 0 var(--gp-project-width);box-sizing:border-box;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:center;padding:0 1px;margin-inline-end:2px;font-size:10.5px;font-weight:500;line-height:18px;border-radius:5px;background:color-mix(in oklab,var(--gp-tint) 12%,transparent);color:color-mix(in oklab,var(--gp-ink) 69%,var(--gp-tint))}
+.gp-project>span{display:block;overflow:hidden;text-overflow:ellipsis}
+.gp-project[data-lines="2"]{font-size:8px;line-height:9px}
+.gp-project[data-long="true"]{font-size:8px}
 .gp-row[data-checked=true]{background:var(--gp-selected);outline:1px solid var(--gp-line-strong);outline-offset:-1px}
 .gp-row input[type=checkbox]{width:14px;margin:0 3px;accent-color:var(--gp-accent)}
 .gp-preview{position:fixed;inset:auto;margin:0;box-sizing:border-box;pointer-events:none;width:min(340px,95vw);max-height:min(260px,80vh);overflow:hidden;padding:14px;border:1px solid var(--gp-line);border-radius:12px;background:var(--dsw-alias-bg-overlay);color:var(--gp-ink);box-shadow:0 6px 26px #0002;overflow-wrap:anywhere;line-height:1.5;font-size:13px}
@@ -1950,13 +1979,18 @@ window.__ModuleLoader__.load({
         prefs.aliases?.[id] ||
         title(id).replace(/^\[[^\]]+\]\s*/u, "") ||
         title(id);
-      function project(id) {
+      function projectSource(id) {
         const component = title(id).match(/^\[([^\]]+)\]/u)?.[1];
+        return (owner.has(id) && label(id)) || component || label(id);
+      }
+      function customProject(id) {
         return (
           prefs.sessionProjects?.[id] ||
-          prefs.projects?.[owner.get(id) || "ungrouped"] ||
-          shortName((owner.has(id) && label(id)) || component || label(id))
+          prefs.projects?.[owner.get(id) || "ungrouped"]
         );
+      }
+      function project(id) {
+        return customProject(id) || shortName(projectSource(id));
       }
       function editField(field, id, caption, initial = "") {
         setEditor({
@@ -3561,6 +3595,10 @@ window.__ModuleLoader__.load({
         if (holding?.id === id && holding.key === key) holding.visible = true;
         const archived = archives.has(id),
           projectName = byId[id].blank ? "" : project(id),
+          badge =
+            !projectName || customProject(id)
+              ? [projectName]
+              : badgeLines(projectSource(id), searchLang() === "zh"),
           workspaceName = label(id),
           status = statuses.get(id),
           activity = eligible(id) ? activityOf(id, key === "activity") : null,
@@ -3690,16 +3728,19 @@ window.__ModuleLoader__.load({
                 "span",
                 {
                   className: "gp-project",
+                  "data-lines": badge.length,
+                  "data-long": badge.length === 1 && badge[0].length > 7,
+                  "aria-label": badge.join(" "),
                   style: {
                     "--gp-tint":
                       prefs.colors?.[projectName] || tint(projectName),
                   },
                   title:
-                    projectName === workspaceName
+                    badge.join(" ") === workspaceName
                       ? workspaceName
-                      : `${projectName} · ${workspaceName}`,
+                      : `${badge.join(" ")} · ${workspaceName}`,
                 },
-                projectName,
+                ...badge.map((line, key) => h("span", { key }, line)),
               ),
             rename?.id === id && rename.key === key
               ? h(
