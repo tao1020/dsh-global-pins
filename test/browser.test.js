@@ -33,6 +33,39 @@ test("Add workspace uses the desktop chooser once and opens the picked folder", 
   }
 });
 
+test("installation directory requires one explicit confirmation for the same path", async () => {
+  const path = "C:\\DSH\\my project";
+  for (const answer of [false, true, "reject-again", "other-error"]) {
+    const requests = [], prompts = [], opened = [];
+    const f = setup({
+      hostPicker: async () => path,
+      workspaceCreated: (_, request) => {
+        requests.push({ ...request });
+        if (!request.acceptInstallationDirectory || answer === "reject-again") {
+          const code = answer === "other-error" ? "workspace/denied" : "workspace/installation-directory";
+          throw Object.assign(new Error("not added"), {
+            name: "WorkspaceCreateError", rpcError: { code, details: { path } },
+          });
+        }
+      },
+      confirm: (message) => { prompts.push(message); return answer !== false; },
+      workspaceOpened: (id) => opened.push(id),
+    });
+    try {
+      await addWorkspaceButton(f).props.onClick();
+      f.render();
+      const retried = answer === true || answer === "reject-again";
+      assert.deepEqual(requests, retried ? [{ path }, { path, acceptInstallationDirectory: true }] : [{ path }]);
+      assert.equal(prompts.length, answer === "other-error" ? 0 : 1);
+      if (prompts.length) assert.ok(prompts[0].includes(path));
+      assert.deepEqual(opened, answer === true ? ["picked"] : []);
+      assert.equal(f.nodes().some((n) => n.props.role === "alert"), typeof answer === "string");
+    } finally {
+      f.dispose();
+    }
+  }
+});
+
 test("Add workspace respects a canceled Host picker and allows retry", async () => {
   const created = [];
   let picks = 0;
@@ -150,6 +183,7 @@ function setup({
   desktopPicker,
   hostPicker,
   allowPicker = true,
+  confirm,
   workspaceCreated = () => {},
   workspaceOpened = () => {},
   startSession = () => {},
@@ -269,6 +303,7 @@ function setup({
   };
   const sandbox = {
     window: {
+      confirm,
       __DSH_DIRECTORY_PICKER__: desktopPicker,
       __ModuleLoader__: {
         load(entry) {
@@ -344,8 +379,9 @@ function setup({
       }),
     },
     workspaces: {
-      create: async ({ path }) => {
-        workspaceCreated(path);
+      insideInstallationDirectory: async () => false,
+      create: async (request) => {
+        workspaceCreated(request.path, request);
         return { workspaceId: "picked" };
       },
     },

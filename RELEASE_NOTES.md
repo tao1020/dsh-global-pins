@@ -1,3 +1,8 @@
+# v1.8.1
+
+- On DSH 0.4.1-alpha.1, adding a folder inside the installation directory now warns that updates can replace its files. Only an explicit confirmation retries the same folder, once. Canceling leaves it unopened.
+- Ordinary folders, older hosts and tool permissions are unchanged.
+
 # v1.8.0
 
 - Open Activity to find conversations waiting for input, failed runs, unread replies and running tasks across workspaces. Each conversation appears once.
