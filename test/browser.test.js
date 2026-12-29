@@ -3694,6 +3694,11 @@ test("pinned rows get their own container and the list uses a compact scale", ()
     );
     assert.match(css, /\.gp-tab\[aria-selected=true\]\{[^}]*font-weight:600/);
     assert.match(css, /\.gp-project\{[^}]*flex:0 0 var\(--gp-project-width\)/);
+    assert.ok(
+      css.includes(
+        '.gp-project[data-lines="2"]{font-size:8px;line-height:9px}',
+      ),
+    );
     assert.match(css, /@media \(hover:hover\) and \(pointer:fine\)/);
     assert.match(
       css,
@@ -4067,6 +4072,34 @@ test("bulk archive confirms once and never stops activity, even when Host refuse
     assert.match(text(report), /activitySchedule/);
     assert.match(text(report), /activityTurn/);
     assert.ok(!f.nodes().some((n) => n.props.className === "gp-confirm-go"));
+  } finally {
+    f.dispose();
+  }
+});
+test("readable automatic project badges retain the legacy tint", () => {
+  const f = setup({ locale: "zh" });
+  try {
+    f.external({ ...f.saved(), colors: { DSTF: "#567891" } });
+    for (const [name, expected] of [
+      ["dsh-session-title-format", ["DSH", "会话标题"]],
+      ["global-pins-plugin", ["DSH", "全局置顶"]],
+      ["tidb-management-service", ["TiDB", "管理服务"]],
+      ["clinic-ui", ["Clinic", "前端"]],
+      ["serverless-service", ["Serverless"]],
+      ["data-export-plugin", ["data", "export"]],
+      ["CDC", ["CDC"]],
+    ]) {
+      f.ws.items[0].title = name;
+      f.render();
+      const tag = f
+        .nodes(f.row("a"))
+        .find((n) => n.props.className === "gp-project");
+      assert.deepEqual(tag.children.map(text), expected);
+      assert.equal(tag.props["data-lines"], expected.length);
+      assert.ok(tag.props.title.includes(name));
+      if (name === "dsh-session-title-format")
+        assert.equal(tag.props.style["--gp-tint"], "#567891");
+    }
   } finally {
     f.dispose();
   }
