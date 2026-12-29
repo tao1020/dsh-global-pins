@@ -1,3 +1,11 @@
+# v1.8.0
+
+- Open Activity to find conversations waiting for input, failed runs, unread replies and running tasks across workspaces. Each conversation appears once.
+- Finished replies stay in Activity even when no answer is required. Keep the end of the latest reply in view for 0.8 seconds in the focused window, or right-click to mark it as read. Hovering over a preview or scrolling past does not count.
+- These extra reminders last only in the current window. Reloading restores the status reported by DSH. Clearing a local reminder automatically does not change shared reading state.
+- Use the back arrow to return to the previous conversation, or press Cmd/Ctrl+F with an empty search to switch among recent visits. Pins, Recent, Activity and Workspaces each remember their scroll position.
+- The transparent toolbar blends into the desktop sidebar. Project labels line up and conversation titles stay on one line. Restart DSH after updating.
+
 # v1.7.1
 
 - On hosts with native search, keep supplemental matches in memory instead of writing a second plaintext index. Existing caches are not deleted; keep them private.
