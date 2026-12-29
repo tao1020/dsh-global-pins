@@ -102,7 +102,15 @@ async function host(t, sessions, ids = Object.keys(sessions)) {
           data: {
             async readEvents(from, end) {
               reads.push([id, from, end]);
-              return [{ seq: from, time: row.time, type: "assistant/message" }];
+              return Array.from({ length: end - from }, (_, i) => {
+                const seq = from + i;
+                return {
+                  seq,
+                  time: row.time,
+                  type: "assistant/message",
+                  ...row.events?.[seq],
+                };
+              });
             },
           },
           [Symbol.dispose]() {
@@ -193,6 +201,25 @@ test("only pinned sessions strictly past 120 hours expire; replies count even wi
   assert.deepEqual(f.attempts, ["old", "exact"]);
   assert.deepEqual(f.registry.pinnedSessionIds, ["reply", "prompt", "fork"]);
   assert.deepEqual(f.warnings, []);
+});
+
+test("existing pins age from conversation activity, not goal or seed bookkeeping", async (t) => {
+  const events = {
+    9: { type: "goal/change", time: NOW },
+    8: { type: "session/end-seed", time: NOW },
+  };
+  const f = await host(t, {
+    old: { time: OLD, events },
+    reply: { time: NOW, events },
+    user: {
+      time: OLD,
+      events: { ...events, 7: { type: "user/message", time: NOW } },
+    },
+    running: { time: OLD, events, state: { running: true } },
+    newFork: { createdAt: NOW, time: OLD, events },
+  });
+  await f.fire();
+  assert.deepEqual(f.attempts, ["old"]);
 });
 
 test("an expiry boundary crossed during a read still requires an idle state check", async (t) => {
